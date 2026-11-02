@@ -129,28 +129,24 @@
             </form>
 
             <div style="margin-top:2em;">
-                <h3>Display-title preview and rollback</h3>
-                <div class="fieldDescription">
-                    Save the rule first, then run a dry-run before the scheduled task. It makes no
-                    metadata changes and lists the current server title, proposed title, and source.
-                    Rollback restores only titles still owned by Field Language; later manual edits are skipped.
-                </div>
+                <h3>Apply display-title rules</h3>
+                <p class="fieldDescription">First save your settings and review the proposed changes. Then approve and apply them. Approved rules also apply to future imports on the daily schedule.</p>
+                <div id="FieldLangWorkflowStatus" role="status" aria-live="polite">Ready to save and preview your rules.</div>
                 <div class="fieldLangActions">
-                <button is="emby-button" type="button" id="btnOriginalTitleDryRun" class="raised emby-button">
-                    <span>Dry-run display titles</span>
-                </button>
-                <button is="emby-button" type="button" id="btnOriginalTitleRollback" class="emby-button">
-                    <span>Rollback display titles</span>
-                </button>
-                <button is="emby-button" type="button" id="btnOriginalTitleSamples" class="emby-button" disabled>
-                    <span>Apply selected samples</span>
-                </button>
-                <button is="emby-button" type="button" id="btnOriginalTitleApprove" class="emby-button" disabled>
-                    <span>Approve reviewed libraries and future imports</span>
-                </button>
+                    <button is="emby-button" type="button" id="btnOriginalTitleDryRun" class="raised button-submit emby-button"><span>1. Save and preview changes</span></button>
+                    <button is="emby-button" type="button" id="btnOriginalTitleApprove" class="raised emby-button" disabled><span>2. Approve and apply now</span></button>
                 </div>
-                <div id="OriginalTitleSampleChoices"></div>
+                <p class="fieldLangNote">Approval covers all configured movie and series libraries in the preview. Changes to title rules require a new preview and approval.</p>
                 <pre id="OriginalTitleDryRunResults" class="fieldLangNote" style="white-space:pre-wrap; max-height:24em; overflow:auto;"></pre>
+                <details>
+                    <summary>Advanced: apply selected samples or roll back</summary>
+                    <p class="fieldLangNote">Select up to 50 previewed titles to apply only those samples. Rollback restores titles still managed by Field Language and removes display-title rules.</p>
+                    <div id="OriginalTitleSampleChoices"></div>
+                    <div class="fieldLangActions">
+                        <button is="emby-button" type="button" id="btnOriginalTitleSamples" class="raised emby-button" disabled><span>Apply selected samples</span></button>
+                        <button is="emby-button" type="button" id="btnOriginalTitleRollback" class="raised emby-button"><span>Rollback display titles</span></button>
+                    </div>
+                </details>
             </div>
         </div>
     </div>
@@ -159,9 +155,13 @@
         (function () {
             var pluginId = '6b2f4a3c-9d51-4f27-8a6e-1c0d7b5e93a4';
             var reviewToken = null;
+            var reviewRevision = 0;
 
             function invalidateReview() {
                 reviewToken = null;
+                reviewRevision++;
+                document.querySelector('#FieldLangWorkflowStatus').textContent = 'Settings changed. Save and preview before approving.';
+                document.querySelector('#OriginalTitleDryRunResults').textContent = '';
                 document.querySelector('#btnOriginalTitleSamples').disabled = true;
                 document.querySelector('#btnOriginalTitleApprove').disabled = true;
                 document.querySelector('#OriginalTitleSampleChoices').innerHTML = '';
@@ -515,26 +515,27 @@
                 load(this);
             });
 
+            function saveSettings() {
+                var page = document.querySelector('#FieldLangConfigPage');
+                return ApiClient.getPluginConfiguration(pluginId).then(function (config) {
+                    config.TmdbApiKey = page.querySelector('#txtTmdbApiKey').value.trim();
+                    config.Libraries = collectRules(page.querySelector('#FieldLangRules'));
+                    return ApiClient.updatePluginConfiguration(pluginId, config);
+                });
+            }
+
+            document.querySelector('#txtTmdbApiKey').addEventListener('input', invalidateReview);
             document.querySelector('#FieldLangConfigForm').addEventListener('submit', function (e) {
                 e.preventDefault();
                 invalidateReview();
                 Dashboard.showLoadingMsg();
-
-                var page = document.querySelector('#FieldLangConfigPage');
-
-                ApiClient.getPluginConfiguration(pluginId).then(function (config) {
-                    config.TmdbApiKey = page.querySelector('#txtTmdbApiKey').value.trim();
-                    config.Libraries = collectRules(page.querySelector('#FieldLangRules'));
-
-                    return ApiClient.updatePluginConfiguration(pluginId, config).then(function (result) {
-                        Dashboard.processPluginConfigurationUpdateResult(result);
-                    });
+                saveSettings().then(function (result) {
+                    Dashboard.processPluginConfigurationUpdateResult(result);
+                    document.querySelector('#FieldLangWorkflowStatus').textContent = 'Settings saved. Preview changes to approve display-title rules.';
                 }).catch(function () {
                     Dashboard.hideLoadingMsg();
                     Dashboard.alert('Failed to save Field Language configuration.');
                 });
-
-                return false;
             });
 
             function originalTitleRequest(path, body) {
@@ -548,17 +549,28 @@
             }
 
             document.querySelector('#btnOriginalTitleDryRun').addEventListener('click', function () {
+                var form = document.querySelector('#FieldLangConfigForm');
+                if (!form.reportValidity()) { return; }
+                invalidateReview();
+                var revision = reviewRevision;
+                var button = this;
+                button.disabled = true;
+                document.querySelector('#FieldLangWorkflowStatus').textContent = 'Saving settings and checking titles. This may take a few minutes…';
                 Dashboard.showLoadingMsg();
-                originalTitleRequest('FieldLang/OriginalTitles/DryRun').then(function (result) {
+                saveSettings().then(function () {
+                    if (revision !== reviewRevision) { throw new Error('settings-changed'); }
+                    return originalTitleRequest('FieldLang/OriginalTitles/DryRun');
+                }).then(function (result) {
+                    if (revision !== reviewRevision) { throw new Error('settings-changed'); }
                     reviewToken = result.Token;
                     document.querySelector('#btnOriginalTitleSamples').disabled = false;
                     document.querySelector('#btnOriginalTitleApprove').disabled = false;
-                    var lines = ['Dry-run: ' + result.WouldChange + ' of ' + result.Count + ' configured items would change.'];
+                    var lines = [result.WouldChange + ' of ' + result.Count + ' titles or locks would change.'];
                     var choices = '';
-                    (result.Items || []).forEach(function (item) {
+                    (result.Items || []).sort(function (a, b) { return Number(b.WouldChange) - Number(a.WouldChange); }).forEach(function (item) {
                         lines.push((item.WouldChange ? 'CHANGE' : 'KEEP') + ': ' + item.CurrentTitle
                             + ' → ' + (item.ProposedTitle || '(none)') + ' [' + item.Reason + ']');
-                        if (item.ProposedTitle) {
+                        if (item.ProposedTitle && item.WouldChange) {
                             choices += '<label class="fieldLangLock"><input type="checkbox" data-sample-id="'
                                 + esc(item.ItemId) + '" /><span>' + esc(item.CurrentTitle) + ' → '
                                 + esc(item.ProposedTitle) + '</span></label>';
@@ -566,12 +578,22 @@
                     });
                     document.querySelector('#OriginalTitleDryRunResults').textContent = lines.join('\n');
                     document.querySelector('#OriginalTitleSampleChoices').innerHTML = choices;
-                    Dashboard.hideLoadingMsg();
-                }).catch(function () {
-                    Dashboard.hideLoadingMsg();
-                    Dashboard.alert('Original-title dry-run failed. Check the TMDb key and server log.');
-                });
+                    document.querySelector('#FieldLangWorkflowStatus').textContent = 'Preview ready. Review the changes below, then approve and apply.';
+                }).catch(function (error) {
+                    document.querySelector('#FieldLangWorkflowStatus').textContent = error && error.message === 'settings-changed'
+                        ? 'Settings changed during the preview. Save and preview again.'
+                        : 'Could not save settings or preview titles. Check the TMDb key and server log, then try again.';
+                }).finally(function () { button.disabled = false; Dashboard.hideLoadingMsg(); });
             });
+
+            function runFieldLanguageTask() {
+                return ApiClient.getJSON(ApiClient.getUrl('ScheduledTasks')).then(function (tasks) {
+                    var task = tasks.find(function (item) { return item.Key === 'FieldLangApplyTask'; });
+                    if (!task) { throw new Error('task-not-found'); }
+                    if ((task.State || '').toLowerCase() === 'running') { return; }
+                    return ApiClient.ajax({ type: 'POST', url: ApiClient.getUrl('ScheduledTasks/Running/' + encodeURIComponent(task.Id)) });
+                });
+            }
 
             function approveOriginalTitles(libraries) {
                 if (!reviewToken) { return; }
@@ -579,26 +601,30 @@
                 document.querySelectorAll('[data-sample-id]:checked').forEach(function (input) {
                     ids.push(input.getAttribute('data-sample-id'));
                 });
-                if (!libraries && !ids.length) {
-                    Dashboard.alert('Select a few reviewed items first.');
+                if (!libraries && (!ids.length || ids.length > 50)) {
+                    Dashboard.alert('Select between 1 and 50 reviewed titles first.');
                     return;
                 }
-                if (libraries && !window.confirm('Allow the scheduled task to apply these reviewed display-title rules, including future imports?')) {
-                    return;
-                }
+                if (libraries && !window.confirm('Approve the previewed display-title rules for all configured libraries and future imports, and start applying them now?')) { return; }
                 Dashboard.showLoadingMsg();
                 originalTitleRequest('FieldLang/OriginalTitles/Approve', {
                     Token: reviewToken, ItemIds: ids, ApproveLibraries: libraries
                 }).then(function (result) {
                     invalidateReview();
-                    Dashboard.hideLoadingMsg();
-                    Dashboard.alert(libraries ? 'Libraries approved. Run the scheduled task to apply titles.'
-                        : 'Updated ' + result.Updated + ' sample(s). Verify them in Jellyfin and Neptune.');
+                    if (!libraries) {
+                        document.querySelector('#FieldLangWorkflowStatus').textContent = 'Applied ' + result.Updated + ' selected sample(s).';
+                        return;
+                    }
+                    document.querySelector('#FieldLangWorkflowStatus').textContent = 'Rules approved. Starting the Field Language scheduled task…';
+                    return runFieldLanguageTask().then(function () {
+                        document.querySelector('#FieldLangWorkflowStatus').textContent = 'Rules approved and the task has started. Titles update in the background; future imports run on the schedule.';
+                    }).catch(function () {
+                        document.querySelector('#FieldLangWorkflowStatus').textContent = 'Rules approved, but the task could not be started. Run Apply per-field metadata languages in Dashboard → Scheduled Tasks.';
+                    });
                 }).catch(function () {
                     invalidateReview();
-                    Dashboard.hideLoadingMsg();
-                    Dashboard.alert('Approval failed or the preview expired. Run another dry-run.');
-                });
+                    document.querySelector('#FieldLangWorkflowStatus').textContent = 'Approval failed or the preview expired. Save and preview again.';
+                }).finally(function () { Dashboard.hideLoadingMsg(); });
             }
             document.querySelector('#btnOriginalTitleSamples').addEventListener('click', function () { approveOriginalTitles(false); });
             document.querySelector('#btnOriginalTitleApprove').addEventListener('click', function () { approveOriginalTitles(true); });

@@ -1,6 +1,8 @@
 # Changelog
 
-## 2.4.0.0 — Unreleased
+## 2.4.1.0 — Unreleased
+
+- Save and preview in one step, then approve and start the scheduled task from the settings page.
 
 - Add a Field Language logo for installed plugins and the catalogue.
 

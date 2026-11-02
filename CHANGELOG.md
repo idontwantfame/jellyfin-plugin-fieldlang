@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.4.1.0 — Unreleased
+## 2.4.1.0
 
 - Save and preview in one step, then approve and start the scheduled task from the settings page.
 
@@ -9,6 +9,15 @@
 - Make display-title controls and safety actions more compact and usable on narrow screens.
 - Copy display-title rules between movie and series libraries, including unsaved edits.
   Copies are independent and still require saving and review.
+
+<!-- generated-commit-changelog -->
+
+### Commits since v2.3.0.0
+
+- Simplify title review and apply workflow ([ff05271](https://github.com/idontwantfame/jellyfin-plugin-fieldlang/commit/ff05271ea65930e4f0027676995983b342e6680b))
+- Add Field Language plugin artwork ([425b356](https://github.com/idontwantfame/jellyfin-plugin-fieldlang/commit/425b3560b7eaeea1b5e0e99ccb98f87580d8d8f9))
+- Improve settings layout and copy display-title rules ([af2a794](https://github.com/idontwantfame/jellyfin-plugin-fieldlang/commit/af2a794b91fe0dcb4297501793938fc20b72dde2))
+- chore: publish catalogue entry for v2.3.0.0 ([c966288](https://github.com/idontwantfame/jellyfin-plugin-fieldlang/commit/c966288dfa3f763c14cb31e33d97ebaf9c7af216))
 
 ## 2.3.0.0
 

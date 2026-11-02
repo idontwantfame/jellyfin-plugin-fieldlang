@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.4.0.0 — Unreleased
+
+- Make display-title controls and safety actions more compact and usable on narrow screens.
+- Copy display-title rules between movie and series libraries, including unsaved edits.
+  Copies are independent and still require saving and review.
+
 ## 2.3.0.0
 
 - Add a generic translated-title action to each source-language rule and the default action.

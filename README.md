@@ -48,6 +48,11 @@ rollback. Descriptions, audio preferences and media filenames are unaffected.
 
 ### Display-title language rules (2.2.0.0)
 
+To reuse display-title settings, enable display-title rules in the destination movie or series
+and choose **Copy display-title rules from**. Copying replaces that destination’s display-title
+conditions with the source’s current values, including unsaved edits. The copies are independent;
+save and run a new preview before approving the destination. Other field rules are unchanged.
+
 Under **Rules → your library → Movie/Series → Original title**, enable **Choose by original
 language** to decide which source languages should use original display titles:
 
@@ -145,7 +150,7 @@ Jellyfin administrator authentication. No external metadata or media sidecar fil
 
 ## Install
 
-### Build from source (2.3.0.0)
+### Build from source (2.4.0.0)
 
 For normal installation, use the published releases and Jellyfin catalogue below. To try an
 unreleased source build, follow these manual steps or download a tested Actions artifact.
@@ -157,7 +162,7 @@ unreleased source build, follow these manual steps or download a tested Actions 
    the exact path depends on the container image and its configuration.
 4. Move existing Field Language version folders outside `plugins` as a backup. Preserve its
    configuration XML; do not delete the plugin configuration directory.
-5. Create `Field Language_2.3.0.0` inside `plugins` and copy
+5. Create `Field Language_2.4.0.0` inside `plugins` and copy
    `Jellyfin.Plugin.FieldLang/bin/Release/net10.0/Jellyfin.Plugin.FieldLang.dll` into it.
    Copy only this plugin DLL, not Jellyfin's own DLLs from the build output. Ensure the Jellyfin
    container user can read the folder and DLL.
@@ -263,7 +268,7 @@ and unrelated field locks added during those lookups, plus rule reapproval durin
 Temporary test files are removed when the test process finishes normally.
 This suite does not replace live Jellyfin 12.1/Neptune validation on the target server.
 
-The working build is **2.3.0.0**, described in [CHANGELOG.md](CHANGELOG.md). The repository manifest
+The working build is **2.4.0.0**, described in [CHANGELOG.md](CHANGELOG.md). The repository manifest
 continues to list existing published releases until the release workflow publishes new assets.
 
 ## GitHub builds and releases
@@ -281,7 +286,7 @@ To publish after sample validation:
 2. Open **Actions → Build and release → Run workflow**, select `main`, and check `publish`.
    Leaving it unchecked builds an artifact without creating a release or editing the catalogue.
 3. Alternatively, push a tag matching the project's four-part assembly version, such as
-   `v2.3.0.0`. A tag mismatch fails packaging instead of publishing a mislabeled DLL.
+   `v2.4.0.0`. A tag mismatch fails packaging instead of publishing a mislabeled DLL.
 4. The workflow publishes the ZIP, MD5/SHA-256 checksums, and a catalogue manifest to
    [Releases](https://github.com/idontwantfame/jellyfin-plugin-fieldlang/releases). It then updates
    `manifest.json` and `CHANGELOG.md` on `main`. Release notes include the hand-written highlights
@@ -307,7 +312,7 @@ Local release-tooling checks and packaging (Python 3.10+; use a fresh output dir
 ```bash
 python3 -m unittest discover -s tests -p 'test_release.py' -v
 python3 scripts/release.py package --output dist \
-  --repository idontwantfame/jellyfin-plugin-fieldlang --tag v2.3.0.0 --commit HEAD
+  --repository idontwantfame/jellyfin-plugin-fieldlang --tag v2.4.0.0 --commit HEAD
 ```
 
 ## Prior art

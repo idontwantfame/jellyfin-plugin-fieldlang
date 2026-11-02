@@ -32,6 +32,22 @@
         .fieldLangLock span { font-size: .85em; }
         .fieldLangLanguageRules { margin: .5em 0 1.5em 1em; padding: 1em; border-left: 2px solid rgba(127,127,127,.4); }
         .fieldLangLanguageRow { display: flex; flex-wrap: wrap; gap: .6em; align-items: center; margin: .6em 0; }
+        #FieldLangConfigPage .fieldLangLanguageRow input { width: 6em; max-width: 100%; margin: 0; }
+        #FieldLangConfigPage .fieldLangLanguageRow select { width: 14em; max-width: 100%; margin: 0; }
+        #FieldLangConfigPage .fieldLangLanguageRow button { margin: 0; }
+        #FieldLangConfigPage [hidden] { display: none !important; }
+        .fieldLangLanguageRules h4 { margin: 0 0 .8em; }
+        .fieldLangLanguageOptions { margin-top: .8em; }
+        .fieldLangLanguageOptions .fieldLangNote { margin-bottom: .6em; }
+        .fieldLangCopy { margin: 1em 0; }
+        .fieldLangCopy select { width: auto; max-width: 100%; }
+        .fieldLangActions { display: flex; flex-wrap: wrap; gap: .6em; margin-top: .8em; }
+        .fieldLangActions button { margin: 0; }
+        @media (max-width: 40em) {
+            .fieldLangBody { padding-left: .3em; }
+            .fieldLangRow { flex-wrap: wrap; }
+            .fieldLangLanguageRules { margin-left: 0; }
+        }
     </style>
     <div data-role="content">
         <div class="content-primary">
@@ -119,6 +135,7 @@
                     metadata changes and lists the current server title, proposed title, and source.
                     Rollback restores only titles still owned by Field Language; later manual edits are skipped.
                 </div>
+                <div class="fieldLangActions">
                 <button is="emby-button" type="button" id="btnOriginalTitleDryRun" class="raised emby-button">
                     <span>Dry-run display titles</span>
                 </button>
@@ -131,6 +148,7 @@
                 <button is="emby-button" type="button" id="btnOriginalTitleApprove" class="emby-button" disabled>
                     <span>Approve reviewed libraries and future imports</span>
                 </button>
+                </div>
                 <div id="OriginalTitleSampleChoices"></div>
                 <pre id="OriginalTitleDryRunResults" class="fieldLangNote" style="white-space:pre-wrap; max-height:24em; overflow:auto;"></pre>
             </div>
@@ -179,7 +197,7 @@
                     + '<button type="button" is="emby-button" class="emby-button" data-remove-language>Remove</button></div>';
             }
 
-            function languageRules(lib, type, rule) {
+            function languageRules(lib, type, rule, sources) {
                 var filtered = rule ? rule.UseLanguageRules === true : true;
                 var defaultAction = rule ? titleAction(rule.DefaultUpdateDisplayTitle, rule.DefaultTitleLanguage) : 'no';
                 var rows = rule ? (rule.LanguageRules || []) : [
@@ -188,6 +206,7 @@
                 return '<div class="fieldLangLanguageRules" data-language-rules="' + esc(lib.Id + '|' + type.Name) + '"'
                     + (rule ? '' : ' hidden') + '>'
                     + '<h4>Display-title language rules</h4>'
+                    + (sources.length ? '<div class="fieldLangCopy"><label>Copy display-title rules from <select is="emby-select" data-copy-source aria-label="Copy display-title rules from"><option value="">Choose a library and type</option>' + sources.map(function (source) { return '<option value="' + esc(source.key) + '">' + esc(source.label) + '</option>'; }).join('') + '</select></label> <button type="button" is="emby-button" class="raised emby-button" data-copy-rules>Copy rules</button><div class="fieldLangNote">Replaces these display-title rules. Later edits are independent; save and review before applying.</div></div>' : '')
                     + '<label class="fieldLangLock"><input type="checkbox" is="emby-checkbox" data-use-language-rules'
                     + (filtered ? ' checked' : '') + ' /><span>Choose by original language</span></label>'
                     + '<div class="fieldLangLanguageOptions"' + (filtered ? '' : ' hidden') + '>'
@@ -220,6 +239,15 @@
                 });
 
                 var html = '';
+                var sources = [];
+                schema.Libraries.forEach(function (lib) {
+                    schema.ItemTypes.filter(function (type) {
+                        return typeAppliesTo(lib.CollectionType, type.Name)
+                            && type.Fields.some(function (field) { return field.Name === 'OriginalTitle'; });
+                    }).forEach(function (type) {
+                        sources.push({ key: lib.Id + '|' + type.Name, label: lib.Name + ' — ' + type.Name });
+                    });
+                });
 
                 schema.Libraries.forEach(function (lib) {
                     var types = schema.ItemTypes.filter(function (t) {
@@ -278,7 +306,7 @@
                                     : '<span class="fieldLangNote">cannot be locked</span>')
                                 + '</div>';
                             if (field.Name === 'OriginalTitle') {
-                                body += languageRules(lib, type, rule);
+                                body += languageRules(lib, type, rule, sources.filter(function (source) { return source.key !== lib.Id + '|' + type.Name; }));
                             }
                         });
                     });
@@ -318,6 +346,33 @@
                 container.onclick = function (e) {
                     var add = e.target.closest('[data-add-language]');
                     var remove = e.target.closest('[data-remove-language]');
+                    var copy = e.target.closest('[data-copy-rules]');
+                    if (copy) {
+                        var destination = copy.closest('[data-language-rules]');
+                        var sourceKey = destination.querySelector('[data-copy-source]').value;
+                        var source = Array.from(container.querySelectorAll('[data-language-rules]')).find(function (section) {
+                            return section.getAttribute('data-language-rules') === sourceKey;
+                        });
+                        var sourceToggle = Array.from(container.querySelectorAll('.fieldLangOriginalTitle')).find(function (input) {
+                            return input.getAttribute('data-library') + '|' + input.getAttribute('data-type') === sourceKey;
+                        });
+                        if (!source || !sourceToggle || !sourceToggle.checked) {
+                            Dashboard.alert('Choose a source with display-title rules enabled.');
+                            return;
+                        }
+                        destination.querySelector('[data-use-language-rules]').checked = source.querySelector('[data-use-language-rules]').checked;
+                        destination.querySelector('[data-default-language-action]').value = source.querySelector('[data-default-language-action]').value;
+                        destination.querySelector('[data-default-title-target]').value = source.querySelector('[data-default-title-target]').value;
+                        var rows = Array.from(source.querySelectorAll('[data-language-rows] .fieldLangLanguageRow')).map(function (row) {
+                            var action = row.querySelector('[data-language-action]').value;
+                            return { Language: row.querySelector('[data-source-language]').value,
+                                UpdateDisplayTitle: action === 'yes',
+                                TitleLanguage: action === 'translate' ? row.querySelector('[data-title-target]').value : '' };
+                        });
+                        destination.querySelector('[data-language-rows]').innerHTML = rows.map(languageRow).join('');
+                        invalidateReview();
+                        syncLanguageControls();
+                    }
                     if (add) {
                         add.closest('[data-language-rules]').querySelector('[data-language-rows]')
                             .insertAdjacentHTML('beforeend', languageRow({ Language: '', UpdateDisplayTitle: true }));

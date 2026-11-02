@@ -6,7 +6,7 @@
     "overview": "Per-field metadata language",
     "owner": "idontwantfame",
     "category": "Metadata",
-    "imageUrl": "",
+    "imageUrl": "https://raw.githubusercontent.com/idontwantfame/jellyfin-plugin-fieldlang/main/Jellyfin.Plugin.FieldLang/logo.png",
     "versions": [
       {
         "version": "2.3.0.0",

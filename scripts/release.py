@@ -119,12 +119,19 @@ def package(root, output, repository, tag=None, commit=None):
     dll = project / "bin" / "Release" / framework / "Jellyfin.Plugin.FieldLang.dll"
     dll_data = dll.read_bytes()
     license_data = (root / "LICENSE").read_bytes()
+    logo_data = (project / "logo.png").read_bytes()
+    plugin_metadata = json.dumps({
+        "guid": scalar(build, "guid"), "name": scalar(build, "name"),
+        "version": version, "targetAbi": abi, "owner": scalar(build, "owner"),
+        "category": scalar(build, "category"), "overview": scalar(build, "overview"),
+        "imagePath": "logo.png", "status": "Active", "autoUpdate": True,
+    }, indent=2).encode("utf-8")
     # A fresh directory prevents accidental replacement of a previously packaged release.
     output.mkdir(parents=True, exist_ok=False)
     archive_name = f"field-language_{version}.zip"
     archive = output / archive_name
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
-        for name, content in ((dll.name, dll_data), ("LICENSE", license_data)):
+        for name, content in ((dll.name, dll_data), ("LICENSE", license_data), ("logo.png", logo_data), ("meta.json", plugin_metadata)):
             entry = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
             entry.compress_type = zipfile.ZIP_DEFLATED
             entry.external_attr = 0o100644 << 16

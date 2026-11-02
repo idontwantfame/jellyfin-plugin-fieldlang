@@ -2,6 +2,8 @@
 
 ## 2.4.0.0 — Unreleased
 
+- Add a Field Language logo for installed plugins and the catalogue.
+
 - Make display-title controls and safety actions more compact and usable on narrow screens.
 - Copy display-title rules between movie and series libraries, including unsaved edits.
   Copies are independent and still require saving and review.

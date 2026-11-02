@@ -13,6 +13,7 @@ description: >
 category: "Metadata"
 artifacts:
   - "Jellyfin.Plugin.FieldLang.dll"
+  - "logo.png"
 changelog: >
   Generic source-to-target display-title rules for any supported language. Choose original,
   keep-current or translated titles, with per-language targets and a default target.

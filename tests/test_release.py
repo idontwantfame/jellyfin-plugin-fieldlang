@@ -20,7 +20,7 @@ class ReleaseTests(unittest.TestCase):
         source = Path(__file__).resolve().parents[1]
         self.project = self.root / "Jellyfin.Plugin.FieldLang"
         self.project.mkdir()
-        for name in ("Jellyfin.Plugin.FieldLang.csproj", "build.yaml"):
+        for name in ("Jellyfin.Plugin.FieldLang.csproj", "build.yaml", "logo.png"):
             shutil.copyfile(source / "Jellyfin.Plugin.FieldLang" / name, self.project / name)
         for name in ("manifest.json", "CHANGELOG.md", "LICENSE"):
             shutil.copyfile(source / name, self.root / name)
@@ -46,9 +46,11 @@ class ReleaseTests(unittest.TestCase):
         output, manifest = self.packaged()
         archive = output / f"field-language_{self.version}.zip"
         with zipfile.ZipFile(archive) as bundle:
-            self.assertEqual(bundle.namelist(), [self.dll.name, "LICENSE"])
+            self.assertEqual(bundle.namelist(), [self.dll.name, "LICENSE", "logo.png", "meta.json"])
             self.assertEqual(bundle.read(self.dll.name), self.dll.read_bytes())
             self.assertIn(b"rbcetin", bundle.read("LICENSE"))
+            self.assertEqual(bundle.read("logo.png"), (self.project / "logo.png").read_bytes())
+            self.assertEqual(json.loads(bundle.read("meta.json"))["imagePath"], "logo.png")
         entry = manifest[0]["versions"][0]
         self.assertEqual(entry["version"], self.version)
         self.assertEqual(entry["checksum"], hashlib.md5(archive.read_bytes(), usedforsecurity=False).hexdigest())

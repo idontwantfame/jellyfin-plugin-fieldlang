@@ -164,7 +164,9 @@ unreleased source build, follow these manual steps or download a tested Actions 
    configuration XML; do not delete the plugin configuration directory.
 5. Create `Field Language_2.4.0.0` inside `plugins` and copy
    `Jellyfin.Plugin.FieldLang/bin/Release/net10.0/Jellyfin.Plugin.FieldLang.dll` into it.
-   Copy only this plugin DLL, not Jellyfin's own DLLs from the build output. Ensure the Jellyfin
+   Copy only this plugin DLL, not Jellyfin's own DLLs from the build output. To show the logo,
+   also copy `Jellyfin.Plugin.FieldLang/logo.png` and set `imagePath` to `logo.png` in the
+   plugin folder's `meta.json`. Ensure the Jellyfin
    container user can read the folder and DLL.
 6. Start Jellyfin, check its startup logs and Dashboard → Plugins, then follow the sample-first
    rollout in [Original titles](#original-titles). Live Jellyfin 12.1/Neptune validation is still required.
@@ -277,7 +279,7 @@ continues to list existing published releases until the release workflow publish
 runs on pushes to `main`, pull requests, version tags, and manual requests. It builds with .NET 10,
 runs the metadata safety suite and release-tooling tests, checks the configuration JavaScript,
 and uploads a `field-language` artifact. Download that artifact from the Actions run; inside it,
-`field-language_<version>.zip` contains just the plugin DLL and its MIT license. One managed DLL
+`field-language_<version>.zip` contains the plugin DLL, logo, metadata and its MIT license. One managed DLL
 supports the target Jellyfin runtime across platforms; no separate Unraid binary is needed.
 
 To publish after sample validation:

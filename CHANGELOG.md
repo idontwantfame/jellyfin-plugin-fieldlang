@@ -1,5 +1,42 @@
 # Changelog
 
+## 2.5.0.0
+
+Behaviour that changes with this version:
+
+- Fields that you locked yourself, or edited after the plugin wrote them, are no longer changed.
+  The plugin records its own locks and releases them when the lock is unticked or the rule removed.
+  During the first complete run after the update, a lock on exactly the localized text counts as the
+  plugin's own.
+- The scheduled task fails with a message when TMDb rejects the key or stops answering, instead of
+  finishing as if everything were done.
+- Seasons and episodes of series with another display order, and files with several episodes, are
+  left alone. TMDb's numbers belong to other episodes there.
+- TMDb's fallback for untranslated titles, and generic names such as "Episode 5", no longer replace
+  a real title. A field without data in the chosen language is no longer locked.
+- For an item in several libraries, the first configured library with a rule for a field decides.
+  A display title needs the approval of the rule that is used.
+- Approving a sample covers the reviewed title only, not a different one that TMDb proposes later.
+
+Corrections:
+
+- Write the configuration to a new file first, keep the previous version, and restore it when the
+  file is damaged; display-title rules then need a new approval. Record each title in a small file of
+  its own before it is changed.
+- Read each item again right before changing it, so that edits, locks, rollbacks and deletions made
+  during a run are kept.
+- Continue a rollback after an item that cannot be saved, and report restored, skipped and failed
+  titles. Allow suspended titles to be managed again.
+- Run the preview in the background with progress, so large libraries do not end in a timeout.
+- Save settings during a run without waiting for its end. Refuse to replace settings that changed
+  since the page was opened, and change only the rules that the page shows.
+- Skip titles with characters that cannot be stored in the configuration file.
+- Wait when TMDb limits the request rate, and read all episodes of a season with one request.
+- Log changes, approvals and rollbacks, with a summary after each run.
+- Settings page: hide the key, name every field, and show rows that prevent saving.
+- Releases: check everything before publishing, resume an interrupted release, and pin the SDK,
+  packages and actions.
+
 ## 2.4.1.0
 
 - Save and preview in one step, then approve and start the scheduled task from the settings page.

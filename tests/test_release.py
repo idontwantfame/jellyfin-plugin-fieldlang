@@ -1,7 +1,9 @@
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -9,7 +11,7 @@ import unittest
 import xml.etree.ElementTree as ET
 import zipfile
 
-from scripts.release import commit_notes, merge_manifest, package, published_changelog
+from scripts.release import check_publication, commit_notes, merge_manifest, package, published_changelog
 
 
 class ReleaseTests(unittest.TestCase):
@@ -147,7 +149,11 @@ class ReleaseTests(unittest.TestCase):
 
     def test_commit_notes_use_the_previous_release_tag(self):
         def git(*args):
-            return subprocess.check_output(["git", "-C", str(self.root), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args], text=True).strip()
+            # Without the developer's own settings, which may require signed commits and tags.
+            environment = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
+            return subprocess.check_output(
+                ["git", "-C", str(self.root), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
+                text=True, env=environment).strip()
         git("init", "-q")
         git("add", ".")
         git("commit", "-qm", "Old upstream work")
@@ -168,6 +174,91 @@ class ReleaseTests(unittest.TestCase):
         rendered = (self.root / "with-notes/release-notes.md").read_text()
         self.assertEqual(rendered.count("<!-- generated-commit-changelog -->"), 1)
         self.assertEqual(rendered.count(f"/commit/{commit}"), 1)
+
+    def catalogue(self):
+        return json.loads((self.root / "manifest.json").read_text())
+
+    def interrupted_release(self):
+        """A published release and a later build of the same version."""
+        published, manifest = self.packaged("published")
+        self.dll.write_bytes(b"built from a later commit")
+        later, _ = self.packaged("later")
+        return published, manifest, later
+
+    def test_a_new_version_can_be_published(self):
+        output, _ = self.packaged()
+        self.assertTrue(check_publication(output, self.catalogue(), "commit"))
+        self.assertTrue(check_publication(output, self.catalogue(), "commit", tag_commit="commit"))
+
+    def test_a_tag_on_another_commit_stops_the_release(self):
+        output, _ = self.packaged()
+        with self.assertRaisesRegex(ValueError, "belongs to commit other"):
+            check_publication(output, self.catalogue(), "commit", tag_commit="other")
+
+    def test_different_files_for_a_catalogued_version_are_rejected_before_publishing(self):
+        _, manifest, later = self.interrupted_release()
+        with self.assertRaisesRegex(ValueError, "Refusing to replace"):
+            check_publication(later, manifest, "commit")
+
+    def test_an_interrupted_release_is_resumed_with_its_own_files(self):
+        published, _, later = self.interrupted_release()
+        self.assertFalse(check_publication(later, self.catalogue(), "later", published, "earlier"))
+
+    def test_an_existing_release_must_describe_this_version(self):
+        published, _, later = self.interrupted_release()
+        original = json.loads((published / "manifest.json").read_text())
+        for field, value in (("version", "99.0.0.0"), ("targetAbi", "99.0.0.0"),
+                             ("sourceUrl", "https://example.invalid/other.zip"), ("owner", "somebody else")):
+            changed = copy.deepcopy(original)
+            (changed[0] if field == "owner" else changed[0]["versions"][0])[field] = value
+            (published / "manifest.json").write_text(json.dumps(changed))
+            with self.subTest(field), self.assertRaisesRegex(ValueError, f"another {field}"):
+                check_publication(later, self.catalogue(), "later", published, "earlier")
+
+    def test_a_finished_release_can_be_repeated_but_not_changed(self):
+        published, manifest, later = self.interrupted_release()
+        self.assertFalse(check_publication(published, manifest, "commit", published, "commit"))
+        with self.assertRaisesRegex(ValueError, "raise the version"):
+            check_publication(later, manifest, "later", published, "earlier")
+
+    def test_an_incomplete_or_damaged_release_is_rejected(self):
+        published, _, later = self.interrupted_release()
+        archive = f"field-language_{self.version}.zip"
+        for name in (archive, archive + ".md5", archive + ".sha256", "manifest.json"):
+            content = (published / name).read_bytes()
+            with self.subTest("missing", name=name):
+                (published / name).unlink()
+                with self.assertRaisesRegex(ValueError, "missing: " + re.escape(name)):
+                    check_publication(later, self.catalogue(), "commit", published)
+            (published / name).write_bytes(content)
+        (published / archive).write_bytes(b"something else")
+        with self.assertRaisesRegex(ValueError, "checksum does not match"):
+            check_publication(later, self.catalogue(), "commit", published)
+
+
+class WorkflowTests(unittest.TestCase):
+    """The workflow can only run on GitHub, so these tests hold on to its decisive lines."""
+
+    def setUp(self):
+        self.workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/build.yml").read_text()
+
+    def test_actions_are_pinned_to_commits(self):
+        actions = re.findall(r"uses: *(\S+)", self.workflow)
+        self.assertGreater(len(actions), 0)
+        for action in actions:
+            self.assertRegex(action, r"^[\w.-]+/[\w.-]+@[0-9a-f]{40}$")
+
+    def test_a_push_does_not_share_the_group_of_a_manual_release(self):
+        group = re.search(r"^concurrency:\n(?:  #.*\n)*  group: (.*)$", self.workflow, re.MULTILINE).group(1)
+        self.assertIn("github.event_name", group)
+
+    def test_the_tag_of_an_existing_release_must_belong_to_main(self):
+        self.assertIn('git merge-base --is-ancestor "$tag_commit" HEAD', self.workflow)
+
+    def test_publishing_waits_for_the_check(self):
+        steps = re.findall(r"^      - name: (.*)$", self.workflow, re.MULTILINE)
+        self.assertLess(steps.index("Check the release before publishing"), steps.index("Publish release assets"))
+        self.assertEqual(self.workflow.count("gh release create"), 1)
 
 
 if __name__ == "__main__":

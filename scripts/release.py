@@ -163,6 +163,56 @@ def package(root, output, repository, tag=None, commit=None):
     return metadata
 
 
+def verify_archive(folder: Path, archive: str) -> list:
+    """Check that a release folder is complete and consistent, and return its manifest."""
+    names = [archive, f"{archive}.md5", f"{archive}.sha256", "manifest.json"]
+    missing = [name for name in names if not (folder / name).is_file()]
+    if missing:
+        raise ValueError(f"The release is incomplete, missing: {', '.join(missing)}")
+    data = (folder / archive).read_bytes()
+    md5 = hashlib.md5(data, usedforsecurity=False).hexdigest()
+    for algorithm, digest in (("md5", md5), ("sha256", hashlib.sha256(data).hexdigest())):
+        if (folder / f"{archive}.{algorithm}").read_text().split() != [digest, archive]:
+            raise ValueError(f"The {algorithm} checksum does not match {archive}")
+    manifest = json.loads((folder / "manifest.json").read_text())
+    if manifest[0]["versions"][0]["checksum"] != md5:
+        raise ValueError(f"The manifest does not describe {archive}")
+    return manifest
+
+
+def check_publication(dist: Path, current: list, commit: str, published: Path | None = None,
+                      tag_commit: str | None = None) -> bool:
+    """Check everything that can stop a release before anything becomes public.
+
+    Returns True when the release has to be created. Returns False when it exists already; its own
+    files then belong into the catalogue, because a build of a later commit is never identical.
+    """
+    metadata = json.loads((dist / "metadata.json").read_text())
+    archive, version = metadata["archive"], metadata["version"]
+    built = verify_archive(dist, archive)
+    if published is None:
+        # GitHub would keep the existing tag and attach the files of another commit to it.
+        if tag_commit is not None and tag_commit != commit:
+            raise ValueError(f"{metadata['tag']} belongs to commit {tag_commit}, not to {commit}")
+        merge_manifest(current, built)
+        return True
+
+    released = verify_archive(published, archive)
+    # Only the archive, the notes and the time may differ from this build. The rest decides what
+    # Jellyfin installs from where, and must not come from an edited release.
+    for field in ("version", "targetAbi", "sourceUrl"):
+        if released[0]["versions"][0][field] != built[0]["versions"][0][field]:
+            raise ValueError(f"The release {metadata['tag']} has another {field} than this repository")
+    if released[0]["owner"] != built[0]["owner"]:
+        raise ValueError(f"The release {metadata['tag']} has another owner than this repository")
+    merge_manifest(current, released)
+    is_catalogued = any(entry["version"] == version for entry in current[0]["versions"])
+    if is_catalogued and (published / archive).read_bytes() != (dist / archive).read_bytes():
+        # Without this, the run would succeed although the new code is not published.
+        raise ValueError(f"Version {version} is published already; raise the version to release this commit")
+    return False
+
+
 def write_manifest(path, content):
     # Keep an existing catalogue intact if serialization or writing fails.
     with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as temporary:
@@ -195,9 +245,19 @@ def main():
     merging.add_argument("--current", type=Path, required=True)
     merging.add_argument("--release", type=Path, required=True)
     merging.add_argument("--changelog", type=Path)
+    checking = commands.add_parser("check-publication", help="Print 'create' or 'reuse', or fail")
+    checking.add_argument("--dist", type=Path, required=True)
+    checking.add_argument("--current", type=Path, required=True)
+    checking.add_argument("--commit", required=True)
+    checking.add_argument("--published", type=Path, help="Files of the existing release, if there is one")
+    checking.add_argument("--tag-commit", help="Commit of the existing version tag, if there is one")
     args = parser.parse_args()
     if args.command == "package":
         print(json.dumps(package(args.root, args.output, args.repository, args.tag, args.commit)))
+    elif args.command == "check-publication":
+        current = json.loads(args.current.read_text())
+        is_new = check_publication(args.dist, current, args.commit, args.published, args.tag_commit)
+        print("create" if is_new else "reuse")
     else:
         current = json.loads(args.current.read_text())
         released = json.loads(args.release.read_text())

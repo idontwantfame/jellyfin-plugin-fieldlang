@@ -1,0 +1,7 @@
+<Project>
+  <PropertyGroup>
+    <!-- packages.lock.json records the content hash of every package. CI refuses anything else. -->
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <RestoreLockedMode Condition="'$(ContinuousIntegrationBuild)' == 'true'">true</RestoreLockedMode>
+  </PropertyGroup>
+</Project>

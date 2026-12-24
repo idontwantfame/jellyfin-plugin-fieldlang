@@ -4,6 +4,19 @@ using MediaBrowser.Model.Entities;
 
 namespace Jellyfin.Plugin.FieldLang.Configuration;
 
+/// <summary>How a localized value relates to the value an item has now.</summary>
+internal enum LocalizedValueState
+{
+    /// <summary>TMDb has no value for this field in the requested language.</summary>
+    NoData,
+
+    /// <summary>The item already has the localized value.</summary>
+    Same,
+
+    /// <summary>The item has another value.</summary>
+    Different,
+}
+
 /// <summary>
 /// One field that can be pulled in its own language.
 /// </summary>
@@ -17,7 +30,11 @@ public sealed record LocalizableField(
     string Label,
     MetadataField? LockField,
     Func<LocalizedFields, BaseItem, bool> Apply,
-    bool RequiresLanguage = true);
+    bool RequiresLanguage = true)
+{
+    /// <summary>Gets the comparison that decides what <see cref="Apply"/> would do.</summary>
+    internal Func<LocalizedFields, BaseItem, LocalizedValueState> Compare { get; init; } = (_, _) => LocalizedValueState.NoData;
+}
 
 /// <summary>
 /// The item types and fields this plugin knows how to localize.
@@ -63,19 +80,12 @@ public static class FieldCatalog
         (_, _) => false,
         RequiresLanguage: false);
 
-    private static readonly LocalizableField _genres = new(
+    private static readonly LocalizableField _genres = Create(
         "Genres", "Genres", MetadataField.Genres,
-        (src, item) =>
-        {
-            if (src.Genres is not { Length: > 0 } genres
-                || (item.Genres is not null && item.Genres.SequenceEqual(genres, StringComparer.Ordinal)))
-            {
-                return false;
-            }
-
-            item.Genres = genres;
-            return true;
-        });
+        (src, item) => src.Genres is not { Length: > 0 } genres ? LocalizedValueState.NoData
+            : item.Genres is not null && item.Genres.SequenceEqual(genres, StringComparer.Ordinal) ? LocalizedValueState.Same
+            : LocalizedValueState.Different,
+        (src, item) => item.Genres = src.Genres!);
 
     /// <summary>
     /// Gets the fields supported per item type.
@@ -118,15 +128,32 @@ public static class FieldCatalog
         Func<LocalizedFields, string?> read,
         Func<BaseItem, string?> get,
         Action<BaseItem, string> set) =>
+        Create(
+            name,
+            label,
+            lockField,
+            (src, item) => string.IsNullOrWhiteSpace(read(src)) ? LocalizedValueState.NoData
+                : string.Equals(get(item), read(src), StringComparison.Ordinal) ? LocalizedValueState.Same
+                : LocalizedValueState.Different,
+            (src, item) => set(item, read(src)!));
+
+    private static LocalizableField Create(
+        string name,
+        string label,
+        MetadataField? lockField,
+        Func<LocalizedFields, BaseItem, LocalizedValueState> compare,
+        Action<LocalizedFields, BaseItem> write) =>
         new(name, label, lockField, (src, item) =>
         {
-            var value = read(src);
-            if (string.IsNullOrWhiteSpace(value) || string.Equals(get(item), value, StringComparison.Ordinal))
+            if (compare(src, item) != LocalizedValueState.Different)
             {
                 return false;
             }
 
-            set(item, value);
+            write(src, item);
             return true;
-        });
+        })
+        {
+            Compare = compare,
+        };
 }

@@ -16,13 +16,22 @@ combination, set per library and per item type.
 
 | Item type | Fields |
 |---|---|
-| Movie, Series | Title, **Original title**, Description, Tagline, Genres |
+| Movie, Series | Title, **Display title rules**, Description, Tagline, Genres |
 | Season, Episode | Title, Description |
 
 Limited to what TMDb returns per language. Season and episode payloads only carry name and overview.
 
 If TMDb has no data for a field in the language you asked for, the existing value is kept rather
-than blanked.
+than blanked, and the field is not locked. That includes two cases in which TMDb answers with
+something else instead: the original title of an untranslated movie or series, and generic names
+such as "Episode 5", which never replace a real name.
+
+Seasons and episodes are found by their number in TMDb's aired order. They are left alone when the
+series uses another display order in Jellyfin (such as DVD or absolute order), and so is a file
+that contains several episodes.
+
+If an item is in several libraries, the first library in the plugin's settings that has a rule for a
+field decides about that field.
 
 ## Original titles
 
@@ -53,7 +62,7 @@ and choose **Copy display-title rules from**. Copying replaces that destination�
 conditions with the source’s current values, including unsaved edits. The copies are independent;
 save and run a new preview before approving the destination. Other field rules are unchanged.
 
-Under **Rules → your library → Movie/Series → Original title**, enable **Choose by original
+Under **Rules → your library → Movie/Series → Display title rules**, enable **Choose by original
 language** to decide which source languages should use original display titles:
 
 | Original language | Display-title action |
@@ -82,7 +91,7 @@ full metadata locks, explicit sort titles, descriptions, artwork, media paths, a
 retain the protections described below. Turning conditions off restores the all-language rule and
 also requires a fresh approval. It does not silently broaden an approved Polish-only rule.
 
-For movies and series, enable **Original title** instead of entering a language code. This is a
+For movies and series, enable **Display title rules** instead of entering a language code. This is a
 per-item rule: it uses Jellyfin's valid populated `OriginalTitle` first, then TMDb's `original_title`
 (movie) or `original_name` (series) through the item's TMDb provider id. It falls back to the
 existing display title when neither source has a usable value. Episodes are intentionally excluded:
@@ -93,29 +102,37 @@ web UI overlay. An explicitly configured Jellyfin sort title is preserved. Other
 normal sort title follows the changed display title, keeping title and alphabetical browsing
 consistent.
 
-Before enabling the scheduled task across a library, save the rule and use **Dry-run original
-titles** on the plugin page. It lists every configured movie/series, its current and proposed
-title, and the source/reason without writing metadata. Saving a new rule does **not** approve it:
-the scheduled task will skip its original titles until you explicitly approve selected samples
-or the reviewed libraries. Preview tokens expire after 30 minutes or after settings change.
+Before enabling the scheduled task across a library, use **1. Save and preview changes** on the
+plugin page. It lists every configured movie/series, its current and proposed
+title, and the source/reason without writing metadata. The preview runs on the server and shows its
+progress, so a large library may take longer than one web request. Saving a new rule does **not**
+approve it: the scheduled task will skip its original titles until you explicitly approve selected
+samples or the reviewed libraries. Previews expire after 30 minutes or after settings change.
 Check representative Polish, English, and other-language samples through Jellyfin's API and Neptune
 before approving the libraries and future imports. Sample application changes only titles/locks,
-even if descriptions or other fields have separate language rules configured.
+even if descriptions or other fields have separate language rules configured. A sample approval
+covers the title you reviewed: if TMDb proposes a different one later, that title needs a new
+approval.
 
 Each changed title is journaled in the plugin configuration with its prior display and explicit
-sort title and the plugin's title-lock ownership. The journal is saved **before** the item write,
-and interrupted applications and rollbacks can resume safely. Dashboard configuration saves cannot
-replace the server's journal with an older copy.
+sort title and the plugin's title-lock ownership. The journal entry is on disk **before** the item
+write, and interrupted applications and rollbacks can resume safely (see
+[Files on the server](#files-on-the-server)). Dashboard configuration saves cannot
+replace the server's journal with an older copy. Entries of items that have been missing from
+Jellyfin for more than 30 days are removed.
 Reapproving a rule during an interrupted rollback does not discard recovery state; pending rollback
 blocks title application until it finishes and is not classified as a manual title edit.
 Sample approvals survive unchanged saves, library renames, API key changes, and edits to unrelated
 field rules. Removing an approving original-title rule revokes approvals for its samples.
 
-**Rollback original titles** revokes approvals, removes the original-title rules, and restores
-titles still owned by Field Language. It removes only title locks recorded as added by the plugin,
-leaves all unrelated locks in place, and preserves subsequent manual sort edits. Later manual
-display-title edits are skipped and their backups retained in the plugin configuration for manual
-recovery. Legacy backups without recorded lock ownership retain their locks conservatively.
+**Rollback display titles** (under **Advanced**) revokes approvals, removes the display-title rules,
+and restores titles still owned by Field Language. It removes only title locks recorded as added by
+the plugin, leaves all unrelated locks in place, and preserves subsequent manual sort edits. Later
+manual display-title edits are skipped and their backups retained in the plugin configuration for
+manual recovery. A title that Jellyfin cannot save is counted as failed and does not stop the
+others; run the rollback again for it. When it is not certain who locked a title, for example after an
+interrupted rollback, the lock stays. Legacy backups without recorded lock ownership retain their
+locks conservatively.
 
 Original title takes precedence over a fixed-language Title rule; saving the configuration removes
 the conflicting Title rule. Original-title management **always locks Name**. Existing title locks
@@ -126,21 +143,34 @@ original titles are journaled and locked too; subsequent runs perform no item wr
 changes, its provider identity changes, or its lock is removed, management is suspended and the
 current title is preserved. A changed title alone cannot reliably distinguish a provider refresh
 from a person's edit, so the plugin does not automatically overwrite either after protection is lost.
+The preview lists these suspended titles under **Advanced**. Select them and use **Manage selected
+titles again** to continue: the current title then becomes the one a rollback restores.
+
+If you replace display-title rules with a fixed-language Title rule, the Title rule takes over and the
+journal entries of the affected titles end. Use the rollback first if you want the old titles back.
 
 Suggested rollout:
 
-1. Enable the rule in one library and save it. Run the dry-run; it is read-only.
-2. Select a few Polish, English, and other-language rows and use **Apply selected samples**.
+1. Enable the rule in one library and use **1. Save and preview changes**. The preview is read-only.
+2. Open **Advanced**, select a few Polish, English, and other-language rows and use **Apply selected samples**.
 3. Confirm the server `Name` using your user's item endpoint, `GET /Users/{userId}/Items/{itemId}`, and open the same item in Neptune. Verify descriptions and artwork remain unchanged.
 4. Run a normal metadata refresh on the samples and repeat the task; the locked titles should remain unchanged. Edit one sample title manually and verify the next run preserves your edit.
-5. Run another dry-run, then use **Approve reviewed libraries and future imports**. Run the scheduled task. Import one new item and run the task again to verify the same per-item treatment.
-6. If the result is not wanted, use rollback. It restores recorded titles without touching media files, paths, watch state, artwork, or descriptions, and prevents the next task from reapplying the rule.
+5. Run another preview, then use **2. Approve and apply now**. It approves the reviewed libraries and future imports, and starts the scheduled task. Import one new item and run the task again to verify the same per-item treatment.
+6. If the result is not wanted, use **Rollback display titles**. It restores recorded titles without touching media files, paths, watch state, artwork, or descriptions, and prevents the next task from reapplying the rule.
 
-Administrator API tools: `POST /FieldLang/OriginalTitles/DryRun` returns a `Token` and review rows;
-`POST /FieldLang/OriginalTitles/Approve` accepts `{ "Token": "...", "ItemIds": ["..."], "ApproveLibraries": false }`
-for immediate samples, or `ApproveLibraries: true` to authorize the reviewed scopes and future imports.
-`POST /FieldLang/OriginalTitles/Rollback` revokes approvals and restores safe entries. These require
-Jellyfin administrator authentication. No external metadata or media sidecar files are written.
+Administrator API tools, which all require Jellyfin administrator authentication:
+
+| Request | Effect |
+|---|---|
+| `POST /FieldLang/OriginalTitles/DryRun` | Returns a `Token` and review rows when the preview is complete. |
+| `POST /FieldLang/OriginalTitles/DryRun/Start` | Starts the same preview in the background and returns its `Id`. |
+| `GET /FieldLang/OriginalTitles/DryRun/Progress/{id}` | Returns `State`, `Processed` and `Total`, and finally the review in `Result`. |
+| `POST /FieldLang/OriginalTitles/Approve` | Accepts `{ "Token": "...", "ItemIds": ["..."], "ApproveLibraries": false }` for up to 50 immediate samples, or `ApproveLibraries: true` to authorize the reviewed scopes and future imports. |
+| `POST /FieldLang/OriginalTitles/Resume` | Accepts `{ "ItemIds": ["..."] }` and manages suspended titles again. |
+| `POST /FieldLang/OriginalTitles/Rollback` | Revokes approvals and restores safe entries. Returns `Restored`, `Skipped` and `Failed`. |
+
+The plugin itself writes no files next to your media. If a library has Jellyfin's NFO metadata saver
+enabled, Jellyfin may update the NFO file of a changed item, as it does after any other edit.
 
 ## Requirements
 
@@ -150,7 +180,7 @@ Jellyfin administrator authentication. No external metadata or media sidecar fil
 
 ## Install
 
-### Build from source (2.4.1.0)
+### Build from source (2.5.0.0)
 
 For normal installation, use the published releases and Jellyfin catalogue below. To try an
 unreleased source build, follow these manual steps or download a tested Actions artifact.
@@ -162,7 +192,7 @@ unreleased source build, follow these manual steps or download a tested Actions 
    the exact path depends on the container image and its configuration.
 4. Move existing Field Language version folders outside `plugins` as a backup. Preserve its
    configuration XML; do not delete the plugin configuration directory.
-5. Create `Field Language_2.4.1.0` inside `plugins` and copy
+5. Create `Field Language_2.5.0.0` inside `plugins` and copy
    `Jellyfin.Plugin.FieldLang/bin/Release/net10.0/Jellyfin.Plugin.FieldLang.dll` into it.
    Copy only this plugin DLL, not Jellyfin's own DLLs from the build output. To show the logo,
    also copy `Jellyfin.Plugin.FieldLang/logo.png` and set `imagePath` to `logo.png` in the
@@ -194,7 +224,9 @@ languages and actions/targets, save, preview, and approve the reviewed rules and
 For descriptions and other per-field rules, enter the desired metadata language and save.
 
 Rules are applied by the **Apply per-field metadata languages** scheduled task, which runs daily.
-Run it from Dashboard → Scheduled Tasks to apply a change immediately.
+Run it from Dashboard → Scheduled Tasks to apply a change immediately. The task fails with a message
+when TMDb rejects the key or does not answer ten requests in a row; the next run continues. The
+number of updated items, and why others were left alone, is in the Jellyfin log.
 
 ## Locking
 
@@ -203,7 +235,16 @@ Locking pins the field so Jellyfin's normal metadata
 provider stops overwriting it. Unlocked, the provider rewrites it on every refresh and the next task
 run puts it back, so the wrong language shows in between.
 
-Unticking a lock removes it, so you can always release one from the config page.
+The plugin remembers which locks it set and what it wrote. On the next run it releases its own locks
+when you untick **lock**, remove the rule or remove the library from the settings. The locks of
+display-title rules are released by the rollback instead.
+
+A field that you locked yourself, or edited after the plugin wrote it, is yours: the plugin neither
+changes nor unlocks it. Unlock the field in Jellyfin's metadata editor to hand it back.
+
+Versions before 2.5 did not record their locks. During the first complete run after an update, a lock
+on exactly the text that the rule asks for counts as the plugin's own. Other old locks look like
+yours and are kept.
 
 Tagline has no lock in Jellyfin and always works the unlocked way.
 
@@ -223,8 +264,24 @@ A provider ordered after TMDb only overwrites a populated field when `replaceDat
 means manual full refreshes only. On the scheduled refreshes that do most of the work it does
 nothing at all. Running separately avoids provider ordering entirely.
 
-The task only writes when a value actually differs, so re-running it over a correct library costs no
-database writes.
+The task only writes when a value or a lock actually differs, so re-running it over a correct library
+costs no database writes. It does ask TMDb again on every run, because translations change: once per
+movie, series and season for each language. Each item is read again right before it is changed, so an
+edit made while the task runs is not lost.
+
+### Files on the server
+
+Everything is in Jellyfin's `plugins/configurations` folder:
+
+| File | Content |
+|---|---|
+| `Jellyfin.Plugin.FieldLang.xml` | Settings, TMDb key, approvals, title journal and the plugin's locks |
+| `Jellyfin.Plugin.FieldLang.xml.bak` | The previous version. It is restored when the file above is damaged; display-title rules then need a new approval. |
+| `Jellyfin.Plugin.FieldLang.xml.unreadable` | A copy of a damaged file, for manual recovery |
+| `Jellyfin.Plugin.FieldLang.pending/` | Changes of single items since the last save. They are merged at the end of a run, or at the next start after a crash. |
+
+Include all of them in a backup. All but the last contain the TMDb key, and the `.bak` and
+`.unreadable` files can still contain an earlier one after you replace it.
 
 ## Adding a field
 
@@ -268,16 +325,25 @@ Timeout regressions verify that the scheduled task continues to later items whil
 still propagates. Lookups finish before metadata edits, and regressions cover full metadata locks
 and unrelated field locks added during those lookups, plus rule reapproval during interrupted rollback.
 Temporary test files are removed when the test process finishes normally.
+
+`tests/Regressions` contains one test or more for each corrected defect of the 2.5 audit. They run in
+the same command, against a stand-in server that keeps stored and cached items apart as Jellyfin does.
+The settings page has its own tests, which need Node.js and Chrome or Chromium:
+
+```bash
+node --test tests/test_config_page.js   # CHROME=/path/to/chrome if it is not found
+```
+
 This suite does not replace live Jellyfin 12.1/Neptune validation on the target server.
 
-The working build is **2.4.1.0**, described in [CHANGELOG.md](CHANGELOG.md). The repository manifest
+The working build is **2.5.0.0**, described in [CHANGELOG.md](CHANGELOG.md). The repository manifest
 continues to list existing published releases until the release workflow publishes new assets.
 
 ## GitHub builds and releases
 
 [Build and release](https://github.com/idontwantfame/jellyfin-plugin-fieldlang/actions/workflows/build.yml)
 runs on pushes to `main`, pull requests, version tags, and manual requests. It builds with .NET 10,
-runs the metadata safety suite and release-tooling tests, checks the configuration JavaScript,
+runs the metadata safety suite and release-tooling tests, tests the settings page in a browser,
 and uploads a `field-language` artifact. Download that artifact from the Actions run; inside it,
 `field-language_<version>.zip` contains the plugin DLL, logo, metadata and its MIT license. One managed DLL
 supports the target Jellyfin runtime across platforms; no separate Unraid binary is needed.
@@ -288,7 +354,7 @@ To publish after sample validation:
 2. Open **Actions → Build and release → Run workflow**, select `main`, and check `publish`.
    Leaving it unchecked builds an artifact without creating a release or editing the catalogue.
 3. Alternatively, push a tag matching the project's four-part assembly version, such as
-   `v2.4.1.0`. A tag mismatch fails packaging instead of publishing a mislabeled DLL.
+   `v2.5.0.0`. A tag mismatch fails packaging instead of publishing a mislabeled DLL.
 4. The workflow publishes the ZIP, MD5/SHA-256 checksums, and a catalogue manifest to
    [Releases](https://github.com/idontwantfame/jellyfin-plugin-fieldlang/releases). It then updates
    `manifest.json` and `CHANGELOG.md` on `main`. Release notes include the hand-written highlights
@@ -306,15 +372,26 @@ permissions and cannot publish.
 
 For the next version, update `Version`, `AssemblyVersion`, and `FileVersion` in the project,
 `version` in `build.yaml`, and add the matching four-part version section to `CHANGELOG.md` before
-running the workflow. Existing published archives are never overwritten; a rerun only accepts
-an identical ZIP. Pull the workflow's catalogue/changelog commit before starting further work.
+running the workflow. Existing published archives are never overwritten. Pull the workflow's
+catalogue/changelog commit before starting further work.
+
+The release job checks the version, tag, checksums and catalogue before it publishes anything. If it
+stops after the release was created, run the workflow again: it takes the published files and only
+adds the missing catalogue entry. If it was stopped while uploading, GitHub shows a draft release;
+delete the draft first. A version that is already in the catalogue cannot be published
+again with different content; raise the version instead.
+
+The build uses exact versions. NuGet packages are recorded in `packages.lock.json`; after changing a
+package reference, run `dotnet restore` in both project folders and commit the changed lock files,
+because the workflow refuses others. The .NET SDK version is set in `build.yml` and is updated by
+hand. GitHub Actions are pinned to commits, and Dependabot proposes updates for them.
 
 Local release-tooling checks and packaging (Python 3.10+; use a fresh output directory):
 
 ```bash
 python3 -m unittest discover -s tests -p 'test_release.py' -v
 python3 scripts/release.py package --output dist \
-  --repository idontwantfame/jellyfin-plugin-fieldlang --tag v2.4.1.0 --commit HEAD
+  --repository idontwantfame/jellyfin-plugin-fieldlang --tag v2.5.0.0 --commit HEAD
 ```
 
 ## Prior art

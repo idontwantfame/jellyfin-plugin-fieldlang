@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+using System.Xml.Serialization;
 using MediaBrowser.Model.Plugins;
 
 namespace Jellyfin.Plugin.FieldLang.Configuration;
@@ -86,6 +88,9 @@ public class OriginalTitleBackup
     /// <summary>Gets or sets the title immediately before a pending write.</summary>
     public string? PendingPreviousName { get; set; }
 
+    /// <summary>Gets or sets whether the title was not locked before a pending write.</summary>
+    public bool PendingAddsLock { get; set; }
+
     /// <summary>Gets or sets whether Field Language added the title lock.</summary>
     public bool AddedNameLock { get; set; }
 
@@ -97,6 +102,50 @@ public class OriginalTitleBackup
 
     /// <summary>Gets or sets whether a journaled rollback needs to finish after interruption.</summary>
     public bool PendingRollback { get; set; }
+
+    /// <summary>Gets or sets when the item was first missing from the library, if it is.</summary>
+    public DateTime? MissingSince { get; set; }
+
+    /// <summary>Keeps the element out of the file unless it has a value.</summary>
+    /// <returns>True when there is something to store.</returns>
+    public bool ShouldSerializeMissingSince() => MissingSince.HasValue;
+}
+
+/// <summary>
+/// The field locks this plugin set on one item. Jellyfin does not store who locked a field.
+/// </summary>
+public class ItemFieldLocks
+{
+    /// <summary>Gets or sets the Jellyfin item id.</summary>
+    [XmlAttribute]
+    public string ItemId { get; set; } = string.Empty;
+
+    /// <summary>Gets or sets each locked field with a fingerprint of the value that was locked.</summary>
+    [XmlAttribute]
+    public string[] Fields { get; set; } = Array.Empty<string>();
+
+    /// <summary>Gets or sets when the item was first missing from the library, if it is.</summary>
+    public DateTime? MissingSince { get; set; }
+
+    /// <summary>Keeps the element out of the file unless it has a value.</summary>
+    /// <returns>True when there is something to store.</returns>
+    public bool ShouldSerializeMissingSince() => MissingSince.HasValue;
+}
+
+/// <summary>
+/// Everything the plugin remembers about one item. It is written to its own file while a run is in
+/// progress; missing parts mean that the plugin no longer manages them.
+/// </summary>
+public class PendingItemState
+{
+    /// <summary>Gets or sets the Jellyfin item id.</summary>
+    public string ItemId { get; set; } = string.Empty;
+
+    /// <summary>Gets or sets the title journal entry.</summary>
+    public OriginalTitleBackup? Title { get; set; }
+
+    /// <summary>Gets or sets the locks this plugin set.</summary>
+    public ItemFieldLocks? Locks { get; set; }
 }
 
 /// <summary>An individually reviewed title, approved through a dry-run.</summary>
@@ -155,4 +204,25 @@ public class PluginConfiguration : BasePluginConfiguration
 
     /// <summary>Gets or sets reviewed library/type scopes, including future imports.</summary>
     public List<string> OriginalTitleApprovedScopes { get; set; } = new();
+
+    /// <summary>
+    /// Gets or sets the field locks this plugin set. Server-owned, so the settings page neither
+    /// receives nor returns them.
+    /// </summary>
+    [JsonIgnore]
+    public List<ItemFieldLocks> FieldLocks { get; set; } = new();
+
+    /// <summary>
+    /// Gets or sets a value indicating whether <see cref="FieldLocks"/> is complete. It is false after
+    /// an update from a version that did not record locks, until one full run has finished.
+    /// </summary>
+    [JsonIgnore]
+    public bool FieldLockOwnershipTracked { get; set; }
+
+    /// <summary>
+    /// Gets or sets the items that this first run could not check, because they or their lookup
+    /// failed. Only their locks may still come from the earlier version.
+    /// </summary>
+    [JsonIgnore]
+    public List<string> UncheckedLockItems { get; set; } = new();
 }

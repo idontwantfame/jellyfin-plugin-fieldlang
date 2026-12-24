@@ -15,9 +15,18 @@ namespace Jellyfin.Plugin.FieldLang;
 /// </summary>
 public sealed class FieldLangApplier
 {
+    // Jellyfin can drop an item from its cache while TMDb answers. The second attempt then works on
+    // the new object and finds the responses in the cache.
+    private const int MaxAttempts = 2;
+
+    private static readonly TimeSpan _previewContinuation = TimeSpan.FromMinutes(30);
+
     private readonly ILibraryManager _libraryManager;
     private readonly TmdbLocalizedClient _tmdb;
+    private readonly ItemLookup _lookup;
+    private readonly RuleResolver _rules;
     private readonly ILogger<FieldLangApplier> _logger;
+    private DateTime? _unfinishedPreview;
 
     /// <summary>Initializes a new instance of the <see cref="FieldLangApplier"/> class.</summary>
     /// <param name="libraryManager">Library manager.</param>
@@ -27,6 +36,8 @@ public sealed class FieldLangApplier
     {
         _libraryManager = libraryManager;
         _tmdb = tmdb;
+        _lookup = new ItemLookup(tmdb);
+        _rules = new RuleResolver(libraryManager);
         _logger = logger;
     }
 
@@ -52,7 +63,14 @@ public sealed class FieldLangApplier
         string CurrentTitle,
         string? ProposedTitle,
         string Reason,
-        bool WouldChange);
+        bool WouldChange)
+    {
+        /// <summary>Gets a value indicating whether title management stopped after a later edit.</summary>
+        public bool Suspended { get; init; }
+
+        /// <summary>Gets a value indicating whether TMDb did not answer for this item.</summary>
+        public bool LookupFailed { get; init; }
+    }
 
     /// <summary>
     /// Applies every matching rule to one item and saves it if anything actually changed.
@@ -65,18 +83,130 @@ public sealed class FieldLangApplier
     /// already-correct library issues no database writes at all.
     /// </remarks>
     public async Task<bool> ApplyAsync(BaseItem item, CancellationToken cancellationToken)
-        => await ApplySerializedAsync(item, false, cancellationToken).ConfigureAwait(false);
+        => (await ApplySerializedAsync(() => item, false, cancellationToken).ConfigureAwait(false)).Updated;
 
     /// <summary>Applies only a reviewed original-title rule, leaving all other rules untouched.</summary>
-    public Task<bool> ApplyOriginalTitleOnlyAsync(BaseItem item, CancellationToken cancellationToken) =>
-        ApplySerializedAsync(item, true, cancellationToken);
+    public async Task<bool> ApplyOriginalTitleOnlyAsync(BaseItem item, CancellationToken cancellationToken)
+        => (await ApplySerializedAsync(() => item, true, cancellationToken).ConfigureAwait(false)).Updated;
 
-    private async Task<bool> ApplySerializedAsync(BaseItem item, bool originalTitleOnly, CancellationToken cancellationToken)
+    /// <summary>Applies the rules to the current state of an item.</summary>
+    /// <param name="itemId">The item id.</param>
+    /// <param name="originalTitleOnly">Whether to apply only a reviewed display-title rule.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>What happened.</returns>
+    internal Task<ApplyOutcome> ApplyItemAsync(Guid itemId, bool originalTitleOnly, CancellationToken cancellationToken) =>
+        ApplySerializedAsync(() => _libraryManager.GetItemById(itemId), originalTitleOnly, cancellationToken);
+
+    /// <summary>
+    /// Prepares the TMDb cache for a preview. A preview that was interrupted shortly before continues
+    /// with the responses it already has; otherwise a large library could never be finished.
+    /// </summary>
+    internal void BeginPreview()
+    {
+        if (_unfinishedPreview is null || DateTime.UtcNow - _unfinishedPreview > _previewContinuation)
+        {
+            ClearCache();
+        }
+
+        RetryFailedLookups();
+        _unfinishedPreview = DateTime.UtcNow;
+    }
+
+    /// <summary>Asks TMDb again for everything that failed, because a person repeated the request.</summary>
+    internal void RetryFailedLookups() => _tmdb.ForgetFailures();
+
+    /// <summary>Makes the next preview start with fresh TMDb data.</summary>
+    internal void CompletePreview() => _unfinishedPreview = null;
+
+    /// <summary>Gets the item id in the format used in the configuration.</summary>
+    /// <param name="itemId">The item id.</param>
+    /// <returns>The key.</returns>
+    internal static string ItemKey(Guid itemId) => itemId.ToString("N", CultureInfo.InvariantCulture);
+
+    /// <summary>Previews an active original-title rule without writing Jellyfin metadata.</summary>
+    public async Task<OriginalTitlePreview?> PreviewOriginalTitleAsync(BaseItem item, CancellationToken cancellationToken)
+    {
+        if (Plugin.Instance is not { } plugin || ResolveItemType(item) is not { } itemType)
+        {
+            return null;
+        }
+
+        var applicable = _rules.Resolve(item, itemType, plugin.Configuration);
+        if (applicable.Rules.FirstOrDefault(r => r.IsDisplayTitle) is not { } rule)
+        {
+            return null;
+        }
+
+        var backup = plugin.GetTitleBackup(ItemKey(item.Id));
+        OriginalTitlePreview Keep(string reason, bool failed = false) => new(ItemKey(item.Id), itemType, item.Name, null, reason, false)
+        {
+            Suspended = backup is not null && OriginalTitlePolicy.CanResume(
+                item.Name, IsNameLocked(item), item.IsLocked, item.GetProviderId(MetadataProvider.Tmdb), backup),
+            LookupFailed = failed,
+        };
+        if (PreservationReason(plugin, item, backup) is { } preservationReason)
+        {
+            return Keep(preservationReason);
+        }
+
+        var nameBeforeLookup = item.Name;
+        var candidate = await _lookup.GetDisplayTitleAsync(item, itemType, rule.Rule, cancellationToken).ConfigureAwait(false);
+        // Preview must use the same preservation checks as application after a remote await.
+        if (PreservationReason(plugin, item, backup) is { } reasonAfterLookup)
+        {
+            return Keep(reasonAfterLookup);
+        }
+
+        if (item.Name != nameBeforeLookup)
+        {
+            return Keep("title changed during lookup; run another dry-run");
+        }
+
+        if (candidate.Title is null)
+        {
+            return Keep(candidate.Source, candidate.Status == TmdbLookupStatus.Failed);
+        }
+
+        var source = applicable.HasSeveralLibraries ? $"{candidate.Source}; rule of library {rule.Library.LibraryName}" : candidate.Source;
+        var isCurrent = string.Equals(item.Name, candidate.Title, StringComparison.Ordinal);
+        var explanation = !isCurrent ? source
+            : backup is null ? $"already the requested title ({source}); will record ownership and lock title"
+            : $"already the requested title ({source})";
+        return new(ItemKey(item.Id), itemType, item.Name, candidate.Title, explanation, backup is null || backup.PendingWrite || !isCurrent);
+    }
+
+    /// <summary>Gets the approval identity of the display-title rule that applies to an item.</summary>
+    /// <param name="item">The item.</param>
+    /// <param name="itemType">Its catalog type.</param>
+    /// <param name="config">The configuration.</param>
+    /// <returns>The scope, or null without such a rule.</returns>
+    internal string? GetOriginalTitleScope(BaseItem item, string itemType, PluginConfiguration config) =>
+        _rules.Resolve(item, itemType, config).Rules.FirstOrDefault(r => r.IsDisplayTitle)?.ApprovalScope(itemType);
+
+    private async Task<ApplyOutcome> ApplySerializedAsync(Func<BaseItem?> getItem, bool originalTitleOnly, CancellationToken cancellationToken)
     {
         await Plugin.MutationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            return await ApplyCoreAsync(item, originalTitleOnly, cancellationToken).ConfigureAwait(false);
+            if (Plugin.Instance is not { } plugin)
+            {
+                return ApplyOutcome.Nothing;
+            }
+
+            for (var attempt = 1; ; attempt++)
+            {
+                // Read after waiting: an edit or a rollback may have run in the meantime.
+                if (getItem() is not { } item)
+                {
+                    return new ApplyOutcome { Missing = true };
+                }
+
+                var outcome = await ApplyCoreAsync(plugin, item, originalTitleOnly, () => ReferenceEquals(getItem(), item), cancellationToken).ConfigureAwait(false);
+                if (!outcome.Replaced || attempt == MaxAttempts)
+                {
+                    return outcome;
+                }
+            }
         }
         finally
         {
@@ -84,422 +214,417 @@ public sealed class FieldLangApplier
         }
     }
 
-    private async Task<bool> ApplyCoreAsync(BaseItem item, bool originalTitleOnly, CancellationToken cancellationToken)
+    private async Task<ApplyOutcome> ApplyCoreAsync(
+        Plugin plugin,
+        BaseItem item,
+        bool originalTitleOnly,
+        Func<bool> isCurrentItem,
+        CancellationToken cancellationToken)
     {
-        var config = Plugin.Instance?.Configuration;
-        if (config is null || item.IsLocked || ResolveItemType(item) is not { } itemType)
+        if (ResolveItemType(item) is not { } itemType)
         {
-            return false;
+            return ApplyOutcome.Nothing;
         }
 
-        var rules = ResolveRules(item, itemType, config);
-        if (originalTitleOnly)
+        if (item.IsLocked)
         {
-            rules.RemoveAll(r => r.Field != "OriginalTitle");
+            return new ApplyOutcome { ItemLocked = true };
         }
-        if (rules.Count == 0)
+
+        var recorded = plugin.GetFieldLocks(ItemKey(item.Id));
+        var applicable = _rules.Resolve(item, itemType, plugin.Configuration);
+        var rules = applicable.Rules.Where(r => r.IsDisplayTitle || !originalTitleOnly).ToList();
+        // Locks of removed rules are released, but not while Jellyfin cannot say where the item belongs.
+        var releasesLocks = !originalTitleOnly && recorded is not null && applicable.IsInLibrary;
+        if (rules.Count == 0 && !releasesLocks)
         {
-            return false;
+            return ApplyOutcome.Nothing;
         }
 
         // Finish remote lookups before modifying the shared BaseItem. A user can lock metadata
         // while a request is in flight; no earlier rule should leave a partial in-memory edit.
-        var lookupIdentity = LookupIdentity(item);
-        var localizedGroups = new List<(List<FieldLanguageRule> Rules, LocalizedFields Fields)>();
-        foreach (var group in rules.Where(r => r.Field != "OriginalTitle")
-                     .GroupBy(r => r.Language, StringComparer.OrdinalIgnoreCase))
+        var identity = ItemLookup.Identity(item);
+        ApplyOutcome? Superseded() => !isCurrentItem() ? new ApplyOutcome { Replaced = true }
+            : item.IsLocked ? new ApplyOutcome { ItemLocked = true }
+            : ItemLookup.Identity(item) != identity ? ApplyOutcome.Nothing
+            : null;
+        var lookups = new List<(FieldLanguageRule Rule, TmdbLookup<LocalizedFields> Lookup)>();
+        foreach (var group in rules.Where(r => !r.IsDisplayTitle).GroupBy(r => r.Rule.Language, StringComparer.OrdinalIgnoreCase))
         {
-            var localized = await FetchAsync(item, itemType, group.Key, cancellationToken).ConfigureAwait(false);
-            if (item.IsLocked || LookupIdentity(item) != lookupIdentity)
+            var lookup = await _lookup.FetchAsync(item, group.Key, cancellationToken).ConfigureAwait(false);
+            if (Superseded() is { } stop)
             {
-                return false;
+                return stop;
             }
 
-            if (localized is not null)
-            {
-                localizedGroups.Add((group.ToList(), localized));
-            }
+            lookups.AddRange(group.Select(r => (r.Rule, lookup)));
         }
 
-        var changed = false;
-        var originalTitleChanged = false;
-
-        var originalTitleRule = rules.FirstOrDefault(r => string.Equals(
-            r.Field, "OriginalTitle", StringComparison.Ordinal));
-        if (originalTitleRule is not null)
+        var title = rules.FirstOrDefault(r => r.IsDisplayTitle) is { } titleRule
+            ? await PlanTitleAsync(plugin, item, itemType, titleRule, cancellationToken).ConfigureAwait(false)
+            : default;
+        if (Superseded() is { } stopAfterTitle)
         {
-            if (IsApproved(item, itemType, config))
-            {
-                originalTitleChanged = await ApplyOriginalTitleAsync(item, itemType, config, originalTitleRule, cancellationToken)
-                    .ConfigureAwait(false);
-                changed |= originalTitleChanged;
-            }
+            return stopAfterTitle;
         }
 
-        if (item.IsLocked || LookupIdentity(item) != lookupIdentity)
+        // Locks are read after all lookups. Unrelated locks added while awaiting TMDb are preserved
+        // rather than overwritten with an outdated list.
+        var plan = new FieldPlan(item, recorded, plugin.MayHaveUnrecordedLocks(ItemKey(item.Id)));
+        var endsTitleJournal = PlanFields(plugin, item, itemType, lookups, plan);
+        var otherNumbering = ItemLookup.HasOtherNumbering(item);
+        if (releasesLocks)
         {
-            return false;
+            plan.ReleaseUncovered(otherNumbering ? [] : rules
+                .Select(r => FieldCatalog.Find(itemType, r.Rule.Field)?.LockField).OfType<MetadataField>());
         }
 
-        // Snapshot locks after all lookups, including the original-title lookup. Preserve any
-        // unrelated locks added while awaiting TMDb rather than writing an outdated lock array.
-        var locked = new HashSet<MetadataField>(item.LockedFields ?? Array.Empty<MetadataField>());
-        var lockedBefore = new HashSet<MetadataField>(locked);
-        if (originalTitleChanged)
+        var updated = await CommitAsync(plugin, item, plan, title.Change, endsTitleJournal, cancellationToken).ConfigureAwait(false);
+        return new ApplyOutcome
         {
-            locked.Add(MetadataField.Name);
-        }
-
-        foreach (var group in localizedGroups)
-        {
-            foreach (var rule in group.Rules)
-            {
-                if (FieldCatalog.Find(itemType, rule.Field) is not { } field)
-                {
-                    continue;
-                }
-
-                if (field.Apply(group.Fields, item))
-                {
-                    changed = true;
-                    _logger.LogDebug("FieldLang: {Item} {Field} -> {Language}", item.Name, rule.Field, rule.Language);
-                }
-
-                if (field.LockField is { } lockField)
-                {
-                    ApplyLock(rule, lockField, locked);
-                }
-            }
-        }
-
-        if (!locked.SetEquals(lockedBefore))
-        {
-            item.LockedFields = locked.ToArray();
-            changed = true;
-        }
-
-        if (!changed)
-        {
-            return false;
-        }
-
-        await item.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, cancellationToken).ConfigureAwait(false);
-        if (originalTitleChanged)
-        {
-            var backup = FindBackup(config, item);
-            if (backup is not null)
-            {
-                backup.PendingWrite = false;
-            }
-            Plugin.Instance?.SaveConfiguration();
-        }
-        return true;
+            Updated = updated,
+            LockedFields = plan.LockedFields,
+            FieldsWithoutData = otherNumbering ? 0 : plan.FieldsWithoutData,
+            OtherNumbering = otherNumbering,
+            LookupFailed = title.Status == TmdbLookupStatus.Failed || lookups.Any(l => l.Lookup.Status == TmdbLookupStatus.Failed),
+            MissingApiKey = title.Status == TmdbLookupStatus.MissingApiKey || lookups.Any(l => l.Lookup.Status == TmdbLookupStatus.MissingApiKey),
+        };
     }
 
-    /// <summary>Previews an active original-title rule without writing Jellyfin metadata.</summary>
-    public async Task<OriginalTitlePreview?> PreviewOriginalTitleAsync(BaseItem item, CancellationToken cancellationToken)
-    {
-        var config = Plugin.Instance?.Configuration;
-        if (config is null || ResolveItemType(item) is not { } itemType)
-        {
-            return null;
-        }
-
-        var rule = ResolveRules(item, itemType, config).FirstOrDefault(r => string.Equals(
-            r.Field, "OriginalTitle", StringComparison.Ordinal));
-        if (rule is null)
-        {
-            return null;
-        }
-
-        var backup = FindBackup(config, item);
-        if (PreservationReason(item, backup) is { } preservationReason)
-        {
-            return Preview(item, itemType, null, preservationReason, false);
-        }
-
-        var nameBeforeLookup = item.Name;
-        var candidate = await GetOriginalTitleAsync(item, itemType, rule, cancellationToken).ConfigureAwait(false);
-        // Preview must use the same preservation checks as application after a remote await.
-        if (PreservationReason(item, backup) is { } reasonAfterLookup)
-        {
-            return Preview(item, itemType, null, reasonAfterLookup, false);
-        }
-        if (item.Name != nameBeforeLookup)
-        {
-            return Preview(item, itemType, null, "title changed during lookup; run another dry-run", false);
-        }
-        if (candidate.Title is null)
-        {
-            return Preview(item, itemType, null, candidate.Source, false);
-        }
-
-        return Preview(
-            item,
-            itemType,
-            candidate.Title,
-            string.Equals(item.Name, candidate.Title, StringComparison.Ordinal)
-                ? backup is null
-                    ? $"already the requested title ({candidate.Source}); will record ownership and lock title"
-                    : $"already the requested title ({candidate.Source})"
-                : candidate.Source,
-            backup is null || backup.PendingWrite || !string.Equals(item.Name, candidate.Title, StringComparison.Ordinal));
-    }
-
-    private List<FieldLanguageRule> ResolveRules(BaseItem item, string itemType, PluginConfiguration config)
-    {
-        // Match by library id, so renaming a library in Jellyfin does not orphan its rules.
-        var libraryIds = _libraryManager.GetCollectionFolders(item)
-            .Select(f => f.Id.ToString("N", CultureInfo.InvariantCulture))
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-        var rules = config.Libraries
-            .Where(l => libraryIds.Contains(l.LibraryId.Replace("-", string.Empty, StringComparison.Ordinal)))
-            .SelectMany(l => l.Rules)
-            .ToList();
-        return OriginalTitlePolicy.EffectiveRules(rules, itemType);
-    }
-
-    private async Task<bool> ApplyOriginalTitleAsync(
+    /// <summary>Plans the ordinary rules.</summary>
+    /// <returns>True when a Title rule replaces the display-title rule that managed the title so far.</returns>
+    private static bool PlanFields(
+        Plugin plugin,
         BaseItem item,
         string itemType,
-        PluginConfiguration config,
-        FieldLanguageRule rule,
-        CancellationToken cancellationToken)
+        IEnumerable<(FieldLanguageRule Rule, TmdbLookup<LocalizedFields> Lookup)> lookups,
+        FieldPlan plan)
     {
-        var backup = FindBackup(config, item);
-        if (PreservationReason(item, backup) is { } preservationReason)
+        var endsTitleJournal = false;
+        foreach (var (rule, lookup) in lookups)
         {
-            if (backup is not null && !backup.ManualOverrideDetected && !backup.PendingRollback && !item.IsLocked)
+            // Without an answer nothing is known about the field, so its value and lock stay as they are.
+            if (lookup.IsInconclusive || FieldCatalog.Find(itemType, rule.Field) is not { } field)
             {
-                backup.ManualOverrideDetected = true;
-                Plugin.Instance?.SaveConfiguration();
+                continue;
             }
 
-            _logger.LogInformation("FieldLang: preserving {Item}: {Reason}", item.Id, preservationReason);
-            return false;
+            var state = Compare(field, lookup.Value, item);
+            var backup = field.LockField == MetadataField.Name ? plugin.GetTitleBackup(ItemKey(item.Id)) : null;
+            if (backup is { PendingRollback: true })
+            {
+                // The interrupted rollback has to finish first; it still needs the title it knows.
+                continue;
+            }
+
+            if (state != LocalizedValueState.NoData && backup is not null && OwnsTitle(item, backup))
+            {
+                plan.Owned.Add(MetadataField.Name);
+            }
+
+            endsTitleJournal |= plan.Add(rule, field, state, lookup.Value) && backup is not null;
+        }
+
+        return endsTitleJournal;
+    }
+
+    private static LocalizedValueState Compare(LocalizableField field, LocalizedFields? values, BaseItem item)
+    {
+        if (values is null)
+        {
+            return LocalizedValueState.NoData;
+        }
+
+        // TMDb names untranslated seasons and episodes "Episode 5" in the requested language.
+        return field.LockField == MetadataField.Name
+            && item is Season or Episode
+            && PlaceholderTitle.IsGeneric(values.Name, item.IndexNumber)
+            && !PlaceholderTitle.IsGeneric(item.Name, item.IndexNumber)
+            ? LocalizedValueState.NoData
+            : field.Compare(values, item);
+    }
+
+    private async Task<(TitleChange? Change, TmdbLookupStatus Status)> PlanTitleAsync(
+        Plugin plugin,
+        BaseItem item,
+        string itemType,
+        ResolvedRule rule,
+        CancellationToken cancellationToken)
+    {
+        var key = ItemKey(item.Id);
+        var scope = rule.ApprovalScope(itemType);
+        var isLibraryApproved = plugin.Configuration.OriginalTitleApprovedScopes.Contains(scope, StringComparer.Ordinal);
+        var sample = plugin.Configuration.OriginalTitleApprovals.FirstOrDefault(a => a.ItemId == key
+            && (a.RuleScopes.Count == 0 || a.RuleScopes.Contains(scope, StringComparer.Ordinal)));
+        if (!isLibraryApproved && sample is null)
+        {
+            return default;
+        }
+
+        var backup = plugin.GetTitleBackup(key);
+        if (PreservationReason(plugin, item, backup) is { } preservationReason)
+        {
+            var isNew = backup is not null && Suspend(plugin, item, backup);
+            // Once is enough: a suspended title would otherwise be reported again every day.
+            _logger.Log(isNew ? LogLevel.Information : LogLevel.Debug, "FieldLang: preserving the title of {Item}: {Reason}", key, preservationReason);
+            return default;
         }
 
         var nameBeforeLookup = item.Name;
-        var candidate = await GetOriginalTitleAsync(item, itemType, rule, cancellationToken).ConfigureAwait(false);
+        var candidate = await _lookup.GetDisplayTitleAsync(item, itemType, rule.Rule, cancellationToken).ConfigureAwait(false);
         if (candidate.Title is null)
         {
-            return false;
+            return (null, candidate.Status);
         }
 
         // A TMDb lookup can yield while metadata is being edited elsewhere in Jellyfin.
-        if (item.Name != nameBeforeLookup || PreservationReason(item, backup) is not null)
+        if (item.Name != nameBeforeLookup || PreservationReason(plugin, item, backup) is not null)
         {
-            return false;
+            return default;
         }
 
-        var approval = config.OriginalTitleApprovals.FirstOrDefault(a => a.ItemId == item.Id.ToString("N"));
-        if (backup is null && !HasScopeApproval(item, itemType, config)
-            && (approval is null || approval.CurrentTitle != item.Name || approval.ProposedTitle != candidate.Title))
+        // A sample approval covers the title that was reviewed, not whatever TMDb says later.
+        if (!isLibraryApproved && (sample!.ProposedTitle != candidate.Title || (backup is null && sample.CurrentTitle != item.Name)))
         {
-            return false;
+            return default;
         }
 
-        if (string.Equals(item.Name, candidate.Title, StringComparison.Ordinal))
+        // Already-correct titles are tracked and locked too, so later manual edits receive the same
+        // protection as titles changed by this rule.
+        return backup is { PendingWrite: false } && item.Name == candidate.Title && IsNameLocked(item)
+            ? (null, TmdbLookupStatus.Found)
+            : (new TitleChange(candidate.Title, candidate.Source, backup), TmdbLookupStatus.Found);
+    }
+
+    /// <summary>Records that a title is no longer managed, and whether its lock still is this plugin's.</summary>
+    /// <returns>True when the title was managed until now.</returns>
+    private static bool Suspend(Plugin plugin, BaseItem item, OriginalTitleBackup backup)
+    {
+        var isNew = backup is { ManualOverrideDetected: false, PendingRollback: false };
+        // Once this plugin's lock is gone, a lock that appears later is a person's.
+        var ownsLock = OriginalTitlePolicy.OwnsNameLock(item.Name, IsNameLocked(item), backup);
+        if (isNew || (backup.AddedNameLock && !ownsLock))
         {
-            if (backup is not null)
+            backup.ManualOverrideDetected |= isNew;
+            backup.AddedNameLock = ownsLock;
+            plugin.RecordItem(backup.ItemId);
+        }
+
+        return isNew;
+    }
+
+    /// <summary>Records and writes the planned changes.</summary>
+    /// <returns>True when the item was written.</returns>
+    private async Task<bool> CommitAsync(
+        Plugin plugin,
+        BaseItem item,
+        FieldPlan plan,
+        TitleChange? title,
+        bool endsTitleJournal,
+        CancellationToken cancellationToken)
+    {
+        var key = ItemKey(item.Id);
+        var addsTitleLock = title is not null && plan.TakeTitle();
+        var before = plugin.GetFieldLocks(key);
+        var planned = CopyOf(item);
+        WriteChanges(planned, plan, title);
+        var after = FieldLockOwnership.Record(planned, plan.Owned);
+        if (title is null && plan.Changes.Count == 0 && plan.Locked.SetEquals(item.LockedFields ?? []))
+        {
+            // Only the knowledge about the locks changed. It can be found again, so it is saved at
+            // the end of the run instead of for every item.
+            plugin.SetFieldLocks(key, after);
+            if (endsTitleJournal)
             {
-                if (backup.PendingWrite)
-                {
-                    // The first journal save may have failed before a lock-only write. An
-                    // in-memory recovery entry is not proof that its backup reached disk.
-                    Plugin.Instance?.SaveConfiguration();
-                }
-                return backup.PendingWrite || !(item.LockedFields ?? Array.Empty<MetadataField>()).Contains(MetadataField.Name);
+                plugin.SetTitleBackup(key, null);
             }
 
-            // Track and lock already-correct titles too, so later manual edits receive the same
-            // protection as titles changed by this rule.
+            return false;
         }
 
-        backup ??= new OriginalTitleBackup
+        // The journal is durable before the server metadata changes. If the process is interrupted
+        // between these two operations, the next run can safely retry the pending write, and a
+        // rollback still has the title from before the change.
+        var isRecorded = title is not null || endsTitleJournal || !FieldLockOwnership.AreEqual(before, after);
+        var backup = title is null ? null : StageTitle(plugin, item, title, addsTitleLock);
+        if (isRecorded)
         {
-            ItemId = item.Id.ToString("N", CultureInfo.InvariantCulture),
-            OriginalName = item.Name,
-            // ForcedSortName is a deliberate user setting. Never replace it; backing it up makes
-            // rollback complete even if a later Jellyfin version changes that behavior.
-            OriginalForcedSortName = item.ForcedSortName,
-            AddedNameLock = !(item.LockedFields ?? Array.Empty<MetadataField>()).Contains(MetadataField.Name),
-            LockOwnershipRecorded = true,
-            TmdbId = item.GetProviderId(MetadataProvider.Tmdb),
-        };
-        if (!config.OriginalTitleBackups.Contains(backup))
+            plugin.SetFieldLocks(key, FieldLockOwnership.Combine(before, after));
+            plugin.RecordItem(key);
+        }
+
+        var previous = CopyOf(item);
+        WriteChanges(item, plan, title);
+        try
         {
-            config.OriginalTitleBackups.Add(backup);
+            await item.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            // The item is Jellyfin's shared object. Left as it is, the next run would find the new
+            // values there and never write them to the database.
+            CopyManagedFields(previous, item);
+            if (isRecorded)
+            {
+                RecordFailedWrite(plugin, item, before, backup);
+            }
+
+            throw;
+        }
+
+        if (backup is not null)
+        {
+            backup.PendingWrite = false;
+        }
+
+        if (endsTitleJournal)
+        {
+            plugin.SetTitleBackup(key, null);
+        }
+
+        plugin.SetFieldLocks(key, after);
+        if (isRecorded)
+        {
+            plugin.RecordItem(key);
+        }
+
+        LogChanges(key, plan, title, previous, item);
+        return true;
+    }
+
+    /// <summary>
+    /// Takes back what was recorded for a write that failed. Jellyfin stores an item in one
+    /// transaction, so the database still holds the old values. Otherwise a lock that a person adds
+    /// before the next run would look like the one this write was to add.
+    /// </summary>
+    private void RecordFailedWrite(Plugin plugin, BaseItem item, ItemFieldLocks? locks, OriginalTitleBackup? backup)
+    {
+        var key = ItemKey(item.Id);
+        plugin.SetFieldLocks(key, locks);
+        if (backup is { PendingAddsLock: true } && string.Equals(backup.LastAppliedName, item.Name, StringComparison.Ordinal))
+        {
+            // The title was right already, so only this tells the two locks apart.
+            backup.LastAppliedName = string.Empty;
+        }
+
+        try
+        {
+            plugin.RecordItem(key);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            // The caller reports the failed write. This one is repeated with the next save.
+            _logger.LogError(ex, "FieldLang: cannot record the failed write of {Item}", key);
+        }
+    }
+
+    private static OriginalTitleBackup StageTitle(Plugin plugin, BaseItem item, TitleChange title, bool addsLock)
+    {
+        var backup = title.Backup;
+        if (backup is null)
+        {
+            backup = new OriginalTitleBackup
+            {
+                ItemId = ItemKey(item.Id),
+                OriginalName = item.Name,
+                // ForcedSortName is a deliberate user setting. Never replace it; backing it up makes
+                // rollback complete even if a later Jellyfin version changes that behavior.
+                OriginalForcedSortName = item.ForcedSortName,
+                AddedNameLock = addsLock,
+                LockOwnershipRecorded = true,
+                TmdbId = item.GetProviderId(MetadataProvider.Tmdb),
+            };
+            plugin.SetTitleBackup(backup.ItemId, backup);
         }
 
         if (!backup.PendingWrite)
         {
-            // Failed repository writes may have already changed the cached BaseItem. Preserve
-            // the last committed title across retries, even if upstream changes its candidate.
+            // Preserve the last committed title across retries, even if upstream changes its candidate.
             backup.PendingPreviousName = item.Name;
         }
-        backup.LastAppliedName = candidate.Title;
+
+        backup.PendingAddsLock = !IsNameLocked(item);
+        backup.LastAppliedName = title.Title;
         backup.PendingWrite = true;
-        // The rollback journal is durable before the server metadata changes. If the process is
-        // interrupted between these two operations, the next task can safely retry the pending
-        // write and rollback still has the pre-change title.
-        Plugin.Instance?.SaveConfiguration();
-        item.Name = candidate.Title;
-        _logger.LogDebug("FieldLang: {Item} OriginalTitle -> {Source}", item.Id, candidate.Source);
-        return true;
+        return backup;
     }
 
-    private async Task<(string? Title, string Source)> GetOriginalTitleAsync(
-        BaseItem item,
-        string itemType,
-        FieldLanguageRule rule,
-        CancellationToken cancellationToken)
+    private static void WriteChanges(BaseItem item, FieldPlan plan, TitleChange? title)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-        var source = string.Empty;
-        if (rule.UseLanguageRules)
+        foreach (var change in plan.Changes)
         {
-            var identity = LookupIdentity(item);
-            var originalBefore = item.OriginalTitle;
-            var fields = await FetchAsync(item, itemType, "en", cancellationToken).ConfigureAwait(false);
-            if (LookupIdentity(item) != identity || item.OriginalTitle != originalBefore)
-                return (null, "source metadata changed during language lookup; run another dry-run");
-            var language = OriginalTitlePolicy.NormalizeLanguage(fields?.OriginalLanguage);
-            var decision = OriginalTitlePolicy.GetDisplayTitleDecision(rule, language);
-            if (decision.Action == DisplayTitleAction.Keep)
-                return (null, language.Length == 0
-                    ? "original language unavailable; keeping current title"
-                    : $"original language {language}: keep current title");
-            if (decision.Action == DisplayTitleAction.Localized)
-            {
-                var translationId = item.GetProviderId(MetadataProvider.Tmdb);
-                if (string.IsNullOrWhiteSpace(translationId)) return (null, "no TMDb provider id for translated title");
-                var translated = await _tmdb.GetTranslatedTitleAsync(translationId,
-                    itemType == FieldCatalog.Series, decision.Language, cancellationToken).ConfigureAwait(false);
-                if (LookupIdentity(item) != identity || item.OriginalTitle != originalBefore)
-                    return (null, "source metadata changed during translated-title lookup; run another dry-run");
-                return OriginalTitlePolicy.IsValidTitle(translated)
-                    ? (translated, $"original language {language}: use {decision.Language} title (TMDb translation)")
-                    : (null, $"original language {language}: {decision.Language} title unavailable; keeping current title");
-            }
-            source = $"; original language {language}: use original title";
-        }
-        // Jellyfin's provider may already have captured this. It is preferable because it is
-        // exactly the server's own metadata and does not require a network request.
-        if (itemType is not (FieldCatalog.Movie or FieldCatalog.Series))
-        {
-            return (null, "original titles are not supported for this item type");
+            change.Field.Apply(change.Values, item);
         }
 
-        if (OriginalTitlePolicy.IsValidTitle(item.OriginalTitle))
+        if (title is not null)
         {
-            return (item.OriginalTitle, "Jellyfin OriginalTitle" + source);
+            item.Name = title.Title;
         }
 
-        var tmdbId = item.GetProviderId(MetadataProvider.Tmdb);
-        if (string.IsNullOrWhiteSpace(tmdbId))
+        if (!plan.Locked.SetEquals(item.LockedFields ?? []))
         {
-            return (null, "no TMDb provider id");
-        }
-
-        var originalTitleBeforeLookup = item.OriginalTitle;
-        var candidate = itemType switch
-        {
-            FieldCatalog.Movie => (await _tmdb.GetMovieOriginalTitleAsync(tmdbId, cancellationToken).ConfigureAwait(false), "TMDb original_title"),
-            FieldCatalog.Series => (await _tmdb.GetSeriesOriginalTitleAsync(tmdbId, cancellationToken).ConfigureAwait(false), "TMDb original_name"),
-            _ => (null, "original titles are not reliable for this item type"),
-        };
-        if (tmdbId != item.GetProviderId(MetadataProvider.Tmdb)
-            || originalTitleBeforeLookup != item.OriginalTitle)
-        {
-            return (null, "original-title metadata changed during lookup; run another dry-run");
-        }
-        return OriginalTitlePolicy.IsValidTitle(candidate.Item1)
-            ? (candidate.Item1, candidate.Item2 + source) : (null, "no valid original title");
-    }
-
-    // Season and episode responses belong to a parent series and numbering, not their own id.
-    private static (string? TmdbId, int? Season, int? Episode) LookupIdentity(BaseItem item) => item switch
-    {
-        Season season => (season.Series?.GetProviderId(MetadataProvider.Tmdb), season.IndexNumber, null),
-        Episode episode => (episode.Series?.GetProviderId(MetadataProvider.Tmdb), episode.ParentIndexNumber, episode.IndexNumber),
-        _ => (item.GetProviderId(MetadataProvider.Tmdb), null, null),
-    };
-
-    private static string? PreservationReason(BaseItem item, OriginalTitleBackup? backup) =>
-        OriginalTitlePolicy.PreservationReason(item.Name,
-            (item.LockedFields ?? Array.Empty<MetadataField>()).Contains(MetadataField.Name),
-            item.IsLocked, item.GetProviderId(MetadataProvider.Tmdb), backup);
-
-    internal IEnumerable<string> GetOriginalTitleScopes(BaseItem item, string itemType, PluginConfiguration config)
-    {
-        var libraries = _libraryManager.GetCollectionFolders(item).Select(f => f.Id.ToString("N"))
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        return config.Libraries.Where(l => libraries.Contains(l.LibraryId.Replace("-", string.Empty, StringComparison.Ordinal)))
-            .SelectMany(l => l.Rules.Where(r => r.ItemType == itemType && r.Field == "OriginalTitle")
-                .Select(r => Plugin.OriginalTitleScope(l.LibraryId, itemType, r)));
-    }
-
-    private bool HasScopeApproval(BaseItem item, string itemType, PluginConfiguration config) =>
-        GetOriginalTitleScopes(item, itemType, config).Any(scope => config.OriginalTitleApprovedScopes.Contains(scope, StringComparer.Ordinal));
-
-    private bool IsApproved(BaseItem item, string itemType, PluginConfiguration config) =>
-        HasScopeApproval(item, itemType, config)
-        || config.OriginalTitleApprovals.Any(a => a.ItemId == item.Id.ToString("N")
-            && (a.RuleScopes.Count == 0 || GetOriginalTitleScopes(item, itemType, config).Any(scope =>
-                a.RuleScopes.Contains(scope, StringComparer.Ordinal))));
-
-    private static OriginalTitleBackup? FindBackup(PluginConfiguration config, BaseItem item) =>
-        config.OriginalTitleBackups.FirstOrDefault(b => string.Equals(
-            b.ItemId, item.Id.ToString("N", CultureInfo.InvariantCulture), StringComparison.OrdinalIgnoreCase));
-
-    private static OriginalTitlePreview Preview(
-        BaseItem item,
-        string itemType,
-        string? proposed,
-        string reason,
-        bool wouldChange) =>
-        new(item.Id.ToString("N", CultureInfo.InvariantCulture), itemType, item.Name, proposed, reason, wouldChange);
-
-    private static void ApplyLock(FieldLanguageRule rule, MetadataField lockField, HashSet<MetadataField> locked)
-    {
-        if (rule.Lock)
-        {
-            locked.Add(lockField);
-        }
-        else
-        {
-            // Unticking the box has to actually release the field, otherwise a lock set by an
-            // earlier run would stay forever with no way back short of editing the item.
-            locked.Remove(lockField);
+            item.LockedFields = plan.Locked.ToArray();
         }
     }
 
-    private Task<LocalizedFields?> FetchAsync(BaseItem item, string itemType, string language, CancellationToken cancellationToken)
+    // A plain movie object is enough to hold the fields this plugin manages, whatever the item type.
+    private static Movie CopyOf(BaseItem item)
     {
-        var none = Task.FromResult<LocalizedFields?>(null);
+        var copy = new Movie { Id = item.Id };
+        CopyManagedFields(item, copy);
+        return copy;
+    }
 
-        switch (itemType)
+    private static void CopyManagedFields(BaseItem from, BaseItem to)
+    {
+        to.Name = from.Name;
+        to.Overview = from.Overview;
+        to.Tagline = from.Tagline;
+        to.Genres = from.Genres;
+        to.LockedFields = from.LockedFields;
+    }
+
+    private void LogChanges(string key, FieldPlan plan, TitleChange? title, BaseItem before, BaseItem after)
+    {
+        foreach (var change in plan.Changes)
         {
-            case FieldCatalog.Movie when item.GetProviderId(MetadataProvider.Tmdb) is { Length: > 0 } id:
-                return _tmdb.GetMovieAsync(id, language, cancellationToken);
+            _logger.LogInformation("FieldLang: {Item} {Field} -> {Language}", key, change.Field.Name, change.Language);
+        }
 
-            case FieldCatalog.Series when item.GetProviderId(MetadataProvider.Tmdb) is { Length: > 0 } id:
-                return _tmdb.GetSeriesAsync(id, language, cancellationToken);
+        if (title is not null)
+        {
+            _logger.LogInformation("FieldLang: {Item} display title -> {Source}", key, title.Source);
+        }
 
-            // Seasons and episodes are addressed through their series, so they need the parent's id
-            // plus their own numbering -- a loose episode with no series link cannot be looked up.
-            case FieldCatalog.Season when item is Season { IndexNumber: { } season } s
-                                          && s.Series?.GetProviderId(MetadataProvider.Tmdb) is { Length: > 0 } seriesId:
-                return _tmdb.GetSeasonAsync(seriesId, season, language, cancellationToken);
-
-            case FieldCatalog.Episode when item is Episode { ParentIndexNumber: { } season, IndexNumber: { } number } e
-                                           && e.Series?.GetProviderId(MetadataProvider.Tmdb) is { Length: > 0 } seriesId:
-                return _tmdb.GetEpisodeAsync(seriesId, season, number, language, cancellationToken);
-
-            default:
-                return none;
+        var added = (after.LockedFields ?? []).Except(before.LockedFields ?? []).ToList();
+        var released = (before.LockedFields ?? []).Except(after.LockedFields ?? []).ToList();
+        if (added.Count + released.Count > 0)
+        {
+            _logger.LogInformation("FieldLang: {Item} locked: {Added}; released: {Released}", key, string.Join(", ", added), string.Join(", ", released));
         }
     }
+
+    private static bool IsNameLocked(BaseItem item) => (item.LockedFields ?? []).Contains(MetadataField.Name);
+
+    /// <summary>Whether the title and its lock are still exactly what a display-title rule left behind.</summary>
+    private static bool OwnsTitle(BaseItem item, OriginalTitleBackup backup) =>
+        backup is { AddedNameLock: true, LockOwnershipRecorded: true, ManualOverrideDetected: false }
+        && string.Equals(item.Name, backup.LastAppliedName, StringComparison.Ordinal);
+
+    private static string? PreservationReason(Plugin plugin, BaseItem item, OriginalTitleBackup? backup)
+    {
+        // A title that this plugin's own Title rule locked may be taken over by the rule that replaces it.
+        var nameLocked = IsNameLocked(item)
+            && !(backup is null && FieldLockOwnership.Owned(plugin.GetFieldLocks(ItemKey(item.Id)), item).Contains(MetadataField.Name));
+        return OriginalTitlePolicy.PreservationReason(item.Name, nameLocked, item.IsLocked, item.GetProviderId(MetadataProvider.Tmdb), backup)
+            ?? (backup is null && !(OriginalTitlePolicy.IsStorable(item.Name) && OriginalTitlePolicy.IsStorable(item.ForcedSortName))
+                ? "the current title contains characters that cannot be backed up"
+                : null);
+    }
+
+    /// <summary>A display title to write.</summary>
+    /// <param name="Title">The new title.</param>
+    /// <param name="Source">Where it comes from.</param>
+    /// <param name="Backup">The existing journal entry, if any.</param>
+    private sealed record TitleChange(string Title, string Source, OriginalTitleBackup? Backup);
 }

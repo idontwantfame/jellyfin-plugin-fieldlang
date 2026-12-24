@@ -1,3 +1,4 @@
+using System.Xml;
 using Jellyfin.Plugin.FieldLang.Configuration;
 
 namespace Jellyfin.Plugin.FieldLang;
@@ -76,7 +77,31 @@ public static class OriginalTitlePolicy
     /// <summary>Checks a candidate for blank or malformed title data without excluding real titles.</summary>
     public static bool IsValidTitle(string? title) => !string.IsNullOrWhiteSpace(title)
         && title.Length <= 1000
-        && !title.Any(char.IsControl);
+        && !title.Any(char.IsControl)
+        && IsStorable(title);
+
+    /// <summary>
+    /// Whether the journal can hold a text. XML cannot represent control characters or half of a
+    /// surrogate pair, and a file that contains one cannot be read again.
+    /// </summary>
+    /// <param name="text">The text, or null.</param>
+    /// <returns>True when the text survives saving and loading.</returns>
+    public static bool IsStorable(string? text)
+    {
+        for (var i = 0; i < (text?.Length ?? 0); i++)
+        {
+            if (i + 1 < text!.Length && char.IsSurrogatePair(text[i], text[i + 1]))
+            {
+                i++;
+            }
+            else if (!XmlConvert.IsXmlChar(text[i]))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
 
     /// <summary>Explains why an item must be preserved, or returns null when it can be managed.</summary>
     public static string? PreservationReason(
@@ -114,6 +139,11 @@ public static class OriginalTitlePolicy
             return "title changed since Field Language's last write; preserving it";
         }
 
+        if (IsLockedSinceFailedWrite(name, nameLocked, backup))
+        {
+            return "title was locked after a write that failed; preserving it";
+        }
+
         // Refresh and manual edits cannot be distinguished from a title alone. Keep original
         // titles locked and suspend when that protection has been removed instead of guessing.
         return backup.LockOwnershipRecorded && !backup.PendingWrite && !nameLocked
@@ -123,14 +153,54 @@ public static class OriginalTitlePolicy
 
     /// <summary>Whether rollback may restore a title without replacing a later edit.</summary>
     public static bool CanRollback(string name, OriginalTitleBackup backup, bool itemLocked = false, bool nameLocked = true) =>
-        !itemLocked && !backup.ManualOverrideDetected
+        !itemLocked
+        // Suspension ends when the title is locked again and still is the one this plugin wrote.
+        && (!backup.ManualOverrideDetected || (nameLocked && string.Equals(name, backup.LastAppliedName, StringComparison.Ordinal)))
         // A removed title lock relinquishes ownership just as it does during application.
         // Pending operations may legitimately have no lock because their write did not finish.
         && (!backup.LockOwnershipRecorded || nameLocked || backup.PendingWrite || backup.PendingRollback)
+        && !IsLockedSinceFailedWrite(name, nameLocked, backup)
         && (string.Equals(name, backup.LastAppliedName, StringComparison.Ordinal)
             || (backup.PendingRollback && string.Equals(name, backup.OriginalName, StringComparison.Ordinal))
             || (backup.PendingWrite && string.Equals(name,
                 backup.PendingPreviousName ?? backup.OriginalName, StringComparison.Ordinal)));
+
+    /// <summary>Whether a person can hand a suspended title back to the plugin.</summary>
+    public static bool CanResume(string name, bool nameLocked, bool itemLocked, string? tmdbId, OriginalTitleBackup backup) =>
+        !itemLocked
+        && IsStorable(name)
+        && PreservationReason(name, nameLocked, itemLocked, tmdbId, backup) is not null
+        // A rollback that can still finish comes first. Any other one would block the title for good.
+        && !(backup.PendingRollback
+            && CanRollback(name, backup, itemLocked, nameLocked)
+            && (backup.TmdbId is null || string.Equals(backup.TmdbId, tmdbId, StringComparison.Ordinal)));
+
+    /// <summary>
+    /// Whether the lock on a title is the one this plugin added, so that a rollback may remove it.
+    /// </summary>
+    /// <remarks>
+    /// A write sets the title and its lock together, and a rollback takes both back together. While
+    /// one of them is unfinished, a lock next to the other title was therefore added by a person.
+    /// </remarks>
+    /// <param name="name">The current title.</param>
+    /// <param name="nameLocked">Whether it is locked.</param>
+    /// <param name="backup">The journal entry.</param>
+    /// <returns>False when there is no lock, or when it belongs to a person.</returns>
+    public static bool OwnsNameLock(string name, bool nameLocked, OriginalTitleBackup backup) =>
+        nameLocked
+        && backup is { LockOwnershipRecorded: true, AddedNameLock: true }
+        && (string.Equals(name, backup.LastAppliedName, StringComparison.Ordinal)
+            || !(backup.PendingRollback || backup is { PendingWrite: true, PendingAddsLock: true }));
+
+    /// <summary>
+    /// Whether somebody locked the title after a write that did not reach the database. That write
+    /// sets the title and its lock together, so a lock next to the previous title is not its lock.
+    /// </summary>
+    private static bool IsLockedSinceFailedWrite(string name, bool nameLocked, OriginalTitleBackup backup) =>
+        nameLocked
+        && backup is { PendingWrite: true, PendingAddsLock: true }
+        && !string.Equals(name, backup.LastAppliedName, StringComparison.Ordinal)
+        && string.Equals(name, backup.PendingPreviousName ?? backup.OriginalName, StringComparison.Ordinal);
 
     /// <summary>Filters unsupported rules and makes original title take precedence over localized title.</summary>
     public static List<FieldLanguageRule> EffectiveRules(IEnumerable<FieldLanguageRule> rules, string itemType)

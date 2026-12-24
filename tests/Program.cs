@@ -66,12 +66,13 @@ var items = new List<BaseItem>();
 var libraryQueries = 0;
 var library = Stub<ILibraryManager>.Create((method, args) =>
 {
-    if (method.Name == "GetItemList") libraryQueries++;
+    if (method.Name is "GetItemList" or "GetItemIds") libraryQueries++;
     return method.Name switch
     {
         "GetCollectionFolders" => new List<Folder> { folder },
         "GetItemList" => items,
-        "GetItemById" => items.FirstOrDefault(i => i.Id == (Guid)args![0]!),
+        "GetItemIds" => items.Select(i => i.Id).ToList(),
+        "GetItemById" => items.Append(folder).FirstOrDefault(i => i.Id == (Guid)args![0]!),
         _ => null,
     };
 });
@@ -274,7 +275,9 @@ plugin.UpdateConfiguration(unchanged);
 config = plugin.Configuration;
 Check(config.OriginalTitleApprovals.Count == 0, "Removing the approving title rule must revoke its sample approvals");
 
-// Regression for the existing count-based lock comparison: one removal plus one addition.
+// Regression for the existing count-based lock comparison: one removal plus one addition. The lock
+// comes from a version that did not record its locks, which is what this setting means.
+config.FieldLockOwnershipTracked = false;
 config.Libraries[0].Rules = new()
 {
     new() { ItemType = "Movie", Field = "Name", Language = "en", Lock = false },
@@ -763,6 +766,7 @@ await controller.RollbackOriginalTitles(default);
 Check(toEnglish.Name == "English 3002" && !toEnglish.LockedFields.Contains(MetadataField.Name),
     "The title journal must also roll back translated titles safely");
 Console.WriteLine($"Passed {passed} safety checks.");
+Console.WriteLine($"Passed {await RegressionRunner.RunAllAsync()} regression tests.");
 
 public class Stub<T> : DispatchProxy where T : class
 {

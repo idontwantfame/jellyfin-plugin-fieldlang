@@ -63,16 +63,17 @@
 
                 <div class="inputContainer">
                     <label class="inputLabel inputLabelUnfocused" for="txtTmdbApiKey">TMDb API key</label>
-                    <input is="emby-input" type="text" id="txtTmdbApiKey" name="txtTmdbApiKey" />
+                    <input is="emby-input" type="password" id="txtTmdbApiKey" name="txtTmdbApiKey" autocomplete="new-password" disabled />
                     <div class="fieldDescription">
                         Required. Jellyfin's built-in TMDb key is compiled into the server assembly and
                         cannot be reached from a plugin, so this plugin needs its own. A free v3 key works
                         &mdash; register at
                         <a is="emby-linkbutton" class="button-link" target="_blank" rel="noopener noreferrer"
                            href="https://www.themoviedb.org/signup">themoviedb.org/signup</a>,
-                        then copy the <em>API Read Access</em> v3 key from
+                        then copy the value called <em>API Key</em> from
                         <a is="emby-linkbutton" class="button-link" target="_blank" rel="noopener noreferrer"
                            href="https://www.themoviedb.org/settings/api">Settings &rarr; API</a>.
+                        The much longer <em>API Read Access Token</em> does not work here.
                         Nothing is sent anywhere except TMDb.
                     </div>
                 </div>
@@ -96,6 +97,8 @@
                     overwriting it. Unlocked, the provider rewrites it on every refresh and this plugin
                     puts it back on the next run &mdash; still correct, but the wrong language is visible
                     in between. Tagline has no lock in Jellyfin, so it always works the second way.
+                    A field that you locked or edited yourself is left alone. Removing a rule releases
+                    the locks it set.
                     <br /><br />
                     <strong>Display title rules</strong> are different: enable the checkbox instead of entering a
                     language. For original-title actions, Field Language uses Jellyfin's populated
@@ -122,7 +125,7 @@
                 <div id="FieldLangRules"></div>
 
                 <div>
-                    <button is="emby-button" type="submit" class="raised button-submit block emby-button">
+                    <button is="emby-button" type="submit" id="btnFieldLangSave" class="raised button-submit block emby-button" disabled>
                         <span>Save</span>
                     </button>
                 </div>
@@ -131,9 +134,10 @@
             <div style="margin-top:2em;">
                 <h3>Apply display-title rules</h3>
                 <p class="fieldDescription">First save your settings and review the proposed changes. Then approve and apply them. Approved rules also apply to future imports on the daily schedule.</p>
-                <div id="FieldLangWorkflowStatus" role="status" aria-live="polite">Ready to save and preview your rules.</div>
+                <div id="FieldLangWorkflowStatus" role="status" aria-live="polite">Loading settings…</div>
+                <progress id="FieldLangPreviewProgress" aria-label="Checked titles" hidden></progress>
                 <div class="fieldLangActions">
-                    <button is="emby-button" type="button" id="btnOriginalTitleDryRun" class="raised button-submit emby-button"><span>1. Save and preview changes</span></button>
+                    <button is="emby-button" type="button" id="btnOriginalTitleDryRun" class="raised button-submit emby-button" disabled><span>1. Save and preview changes</span></button>
                     <button is="emby-button" type="button" id="btnOriginalTitleApprove" class="raised emby-button" disabled><span>2. Approve and apply now</span></button>
                 </div>
                 <p class="fieldLangNote">Approval covers all configured movie and series libraries in the preview. Changes to title rules require a new preview and approval.</p>
@@ -144,7 +148,12 @@
                     <div id="OriginalTitleSampleChoices"></div>
                     <div class="fieldLangActions">
                         <button is="emby-button" type="button" id="btnOriginalTitleSamples" class="raised emby-button" disabled><span>Apply selected samples</span></button>
-                        <button is="emby-button" type="button" id="btnOriginalTitleRollback" class="raised emby-button"><span>Rollback display titles</span></button>
+                        <button is="emby-button" type="button" id="btnOriginalTitleRollback" class="raised emby-button" disabled><span>Rollback display titles</span></button>
+                    </div>
+                    <p class="fieldLangNote">Field Language stops managing a title that was edited or unlocked later. The preview lists these titles here. If you select one, its current title becomes the one a rollback restores, and approved rules can change it again.</p>
+                    <div id="OriginalTitleSuspendedChoices"></div>
+                    <div class="fieldLangActions">
+                        <button is="emby-button" type="button" id="btnOriginalTitleResume" class="raised emby-button" disabled><span>Manage selected titles again</span></button>
                     </div>
                 </details>
             </div>
@@ -154,17 +163,98 @@
     <script type="text/javascript">
         (function () {
             var pluginId = '6b2f4a3c-9d51-4f27-8a6e-1c0d7b5e93a4';
+            var PREVIEW_POLL_MS = 1000;
+            var MAX_POLL_FAILURES = 5;
+            var MAX_SAMPLES = 50;
+            // The statuses for which the server says in plain text what to do.
+            var EXPLAINED_STATUSES = [400, 404, 409, 503];
+            var page = document.querySelector('#FieldLangConfigPage');
             var reviewToken = null;
             var reviewRevision = 0;
+            // The settings this page shows. Null until they are loaded, because saving a page that
+            // is not filled would delete everything.
+            var loadedConfig = null;
+            var loadNumber = 0;
+            var busy = false;
 
-            function invalidateReview() {
+            function find(selector) {
+                return page.querySelector(selector);
+            }
+
+            function setStatus(text) {
+                find('#FieldLangWorkflowStatus').textContent = text;
+            }
+
+            function updateButtons() {
+                var ready = loadedConfig !== null && !busy;
+                find('#txtTmdbApiKey').disabled = loadedConfig === null;
+                find('#btnFieldLangSave').disabled = !ready;
+                find('#btnOriginalTitleDryRun').disabled = !ready;
+                find('#btnOriginalTitleRollback').disabled = !ready;
+                find('#btnOriginalTitleSamples').disabled = !ready || !reviewToken;
+                find('#btnOriginalTitleApprove').disabled = !ready || !reviewToken;
+                find('#btnOriginalTitleResume').disabled = !ready || !find('[data-suspended-id]');
+            }
+
+            function invalidateReview(message) {
                 reviewToken = null;
                 reviewRevision++;
-                document.querySelector('#FieldLangWorkflowStatus').textContent = 'Settings changed. Save and preview before approving.';
-                document.querySelector('#OriginalTitleDryRunResults').textContent = '';
-                document.querySelector('#btnOriginalTitleSamples').disabled = true;
-                document.querySelector('#btnOriginalTitleApprove').disabled = true;
-                document.querySelector('#OriginalTitleSampleChoices').innerHTML = '';
+                setStatus(message || 'Settings changed. Save and preview before approving.');
+                find('#OriginalTitleDryRunResults').textContent = '';
+                find('#OriginalTitleSampleChoices').innerHTML = '';
+                find('#OriginalTitleSuspendedChoices').innerHTML = '';
+                updateButtons();
+            }
+
+            // An error whose text is meant for the user.
+            function pageError(message) {
+                var error = new Error(message);
+                error.pageMessage = message;
+                return error;
+            }
+
+            // Anything but a plain text from this plugin, such as a proxy's error page, is replaced
+            // with the given text.
+            function describeError(error, fallback) {
+                if (error && error.pageMessage) {
+                    return Promise.resolve(error.pageMessage);
+                }
+                if (!error || EXPLAINED_STATUSES.indexOf(error.status) === -1 || typeof error.text !== 'function') {
+                    return Promise.resolve(fallback);
+                }
+                return error.text().then(function (text) {
+                    var message = JSON.parse(text);
+                    return typeof message === 'string' ? message : fallback;
+                }).catch(function () { return fallback; });
+            }
+
+            // Runs one operation at a time, so that a second click cannot repeat a request and then
+            // report a failure although the first one succeeded.
+            function perform(fallback, action) {
+                if (busy || loadedConfig === null) {
+                    return;
+                }
+                busy = true;
+                updateButtons();
+                Dashboard.showLoadingMsg();
+                Promise.resolve().then(action).catch(function (error) {
+                    return describeError(error, fallback).then(function (message) {
+                        setStatus(message);
+                        Dashboard.alert(message);
+                    });
+                }).finally(function () {
+                    busy = false;
+                    updateButtons();
+                    Dashboard.hideLoadingMsg();
+                });
+            }
+
+            function normalizeId(id) {
+                return (id || '').replace(/-/g, '').toLowerCase();
+            }
+
+            function ruleKey(libraryId, type, field) {
+                return normalizeId(libraryId) + '|' + type + '|' + field;
             }
 
             function esc(s) {
@@ -203,7 +293,8 @@
                 var rows = rule ? (rule.LanguageRules || []) : [
                     { Language: 'pl', UpdateDisplayTitle: true }, { Language: 'ja', UpdateDisplayTitle: false }
                 ];
-                return '<div class="fieldLangLanguageRules" data-language-rules="' + esc(lib.Id + '|' + type.Name) + '"'
+                return '<div class="fieldLangLanguageRules" role="group" aria-label="' + esc(lib.Name + ', ' + type.Name + ', display-title rules') + '"'
+                    + ' data-language-rules="' + esc(lib.Id + '|' + type.Name) + '"'
                     + (rule ? '' : ' hidden') + '>'
                     + '<h4>Display-title language rules</h4>'
                     + (sources.length ? '<div class="fieldLangCopy"><label>Copy display-title rules from <select is="emby-select" data-copy-source aria-label="Copy display-title rules from"><option value="">Choose a library and type</option>' + sources.map(function (source) { return '<option value="' + esc(source.key) + '">' + esc(source.label) + '</option>'; }).join('') + '</select></label> <button type="button" is="emby-button" class="raised emby-button" data-copy-rules>Copy rules</button><div class="fieldLangNote">Replaces these display-title rules. Later edits are independent; save and review before applying.</div></div>' : '')
@@ -228,13 +319,14 @@
             // with document.createElement('input') + setAttribute('is', ...) are never upgraded,
             // so they would render as unstyled inputs.
             function buildRules(container, schema, config) {
-                // Index saved rules for quick lookup: libraryId -> itemType -> field -> rule
+                // Index saved rules for quick lookup. Of duplicates, show the one that the server uses.
                 var saved = {};
                 (config.Libraries || []).forEach(function (lib) {
-                    saved[lib.LibraryId] = saved[lib.LibraryId] || {};
                     (lib.Rules || []).forEach(function (r) {
-                        saved[lib.LibraryId][r.ItemType] = saved[lib.LibraryId][r.ItemType] || {};
-                        saved[lib.LibraryId][r.ItemType][r.Field] = r;
+                        var key = ruleKey(lib.LibraryId, r.ItemType, r.Field);
+                        if (!saved[key] && (r.Language || r.Field === 'OriginalTitle')) {
+                            saved[key] = r;
+                        }
                     });
                 });
 
@@ -265,13 +357,15 @@
                         body += '<div class="fieldLangType">' + esc(type.Name) + '</div>';
 
                         type.Fields.forEach(function (field) {
-                            var rule = (saved[lib.Id] && saved[lib.Id][type.Name]
-                                && saved[lib.Id][type.Name][field.Name]) || null;
+                            var rule = saved[ruleKey(lib.Id, type.Name, field.Name)] || null;
                             var val = rule ? rule.Language : '';
                             // New rows default to locked; that matches the server-side default.
                             var locked = rule ? rule.Lock !== false : true;
-                            var originalRule = (saved[lib.Id] && saved[lib.Id][type.Name]
-                                && saved[lib.Id][type.Name].OriginalTitle);
+                            var originalRule = saved[ruleKey(lib.Id, type.Name, 'OriginalTitle')];
+                            var id = 'FieldLang-' + lib.Id + '-' + type.Name + '-' + field.Name;
+                            // The same words appear once per library and type, so screen readers need all three.
+                            var context = lib.Name + ', ' + type.Name + ', ' + field.Label;
+                            var previous = val;
                             if (field.Name === 'Name' && originalRule) {
                                 val = '';
                             }
@@ -281,9 +375,11 @@
                             }
 
                             body += '<div class="fieldLangRow">'
-                                + '<label class="fieldLangLabel">' + esc(field.Label) + '</label>'
+                                + '<label class="fieldLangLabel" for="' + esc(id) + '">' + esc(field.Label) + '</label>'
                                 + (field.RequiresLanguage
                                     ? '<input is="emby-input" type="text" class="fieldLangInput"'
+                                        + ' id="' + esc(id) + '" aria-label="' + esc(context + ' language') + '"'
+                                        + ' data-previous-value="' + esc(previous) + '"'
                                         + ' placeholder="default"'
                                         + ' data-library="' + esc(lib.Id) + '"'
                                         + ' data-library-name="' + esc(lib.Name) + '"'
@@ -293,6 +389,7 @@
                                         + ' value="' + esc(val) + '" />'
                                     : '<label class="fieldLangLock"><input is="emby-checkbox" type="checkbox"'
                                         + ' class="fieldLangOriginalTitle"'
+                                        + ' id="' + esc(id) + '" aria-label="' + esc('enable display-title rules: ' + lib.Name + ', ' + type.Name) + '"'
                                         + ' data-library="' + esc(lib.Id) + '"'
                                         + ' data-library-name="' + esc(lib.Name) + '"'
                                         + ' data-type="' + esc(type.Name) + '"'
@@ -301,6 +398,7 @@
                                 + (field.Lockable
                                     ? '<label class="fieldLangLock"><input is="emby-checkbox" type="checkbox"'
                                         + ' data-lock-for="' + esc(lib.Id + '|' + type.Name + '|' + field.Name) + '"'
+                                        + ' aria-label="' + esc((field.Name === 'OriginalTitle' ? 'always locked: ' : 'lock: ') + context) + '"'
                                         + (field.Name === 'OriginalTitle' ? ' checked disabled' : (locked ? ' checked' : ''))
                                         + ' /><span>' + (field.Name === 'OriginalTitle' ? 'always locked' : 'lock') + '</span></label>'
                                     : '<span class="fieldLangNote">cannot be locked</span>')
@@ -397,7 +495,12 @@
                             + '"][data-type="' + input.getAttribute('data-type') + '"][data-field="Name"]');
                         if (title) {
                             title.disabled = input.checked;
-                            if (input.checked) { title.value = ''; }
+                            if (input.checked) {
+                                title.setAttribute('data-previous-value', title.value);
+                                title.value = '';
+                            } else {
+                                title.value = title.getAttribute('data-previous-value');
+                            }
                         }
                     }
                     var n = 0;
@@ -490,51 +593,122 @@
                 return Object.keys(byLibrary).map(function (k) { return byLibrary[k]; });
             }
 
-            function load(page) {
-                invalidateReview();
+            // Lists the rules this page has a control for, whether or not they are set.
+            function renderedRules(container) {
+                var rendered = {};
+                container.querySelectorAll('input[data-field]').forEach(function (input) {
+                    rendered[ruleKey(input.getAttribute('data-library'), input.getAttribute('data-type'), input.getAttribute('data-field'))] = true;
+                });
+                return rendered;
+            }
+
+            // Replaces the rules this page shows. Rules without a control here, for example of a
+            // library that is not available at the moment, stay as they are. So does the order of
+            // the libraries, because the first one decides for items in several libraries.
+            function mergeRules(libraries, edited, rendered) {
+                var remaining = edited;
+                return libraries.map(function (library) {
+                    var match = remaining.find(function (e) { return normalizeId(e.LibraryId) === normalizeId(library.LibraryId); });
+                    remaining = remaining.filter(function (e) { return e !== match; });
+                    var kept = (library.Rules || []).filter(function (r) {
+                        return !rendered[ruleKey(library.LibraryId, r.ItemType, r.Field)];
+                    });
+                    return Object.assign({}, library, {
+                        LibraryName: match ? match.LibraryName : library.LibraryName,
+                        Rules: (match ? match.Rules : []).concat(kept)
+                    });
+                }).concat(remaining).filter(function (library) { return library.Rules.length; });
+            }
+
+            // The settings of this page as text, independent of property order and omitted defaults.
+            function settingsOf(config) {
+                return JSON.stringify([config.TmdbApiKey || '', (config.Libraries || []).map(function (lib) {
+                    return [lib.LibraryId, lib.LibraryName || '', (lib.Rules || []).map(function (r) {
+                        return [r.ItemType, r.Field, r.Language || '', r.Lock !== false, !!r.UseLanguageRules,
+                            !!r.DefaultUpdateDisplayTitle, r.DefaultTitleLanguage || '',
+                            (r.LanguageRules || []).map(function (l) { return [l.Language, !!l.UpdateDisplayTitle, l.TitleLanguage || '']; })];
+                    })];
+                })]);
+            }
+
+            // Fills the page. Until that succeeds, nothing can be saved.
+            function load(message) {
+                var number = ++loadNumber;
+                loadedConfig = null;
+                invalidateReview('Loading settings…');
+                find('#txtTmdbApiKey').value = '';
+                find('#FieldLangRules').innerHTML = '';
                 Dashboard.showLoadingMsg();
 
-                Promise.all([
+                return Promise.all([
                     ApiClient.getPluginConfiguration(pluginId),
                     ApiClient.getJSON(ApiClient.getUrl('FieldLang/Schema'))
                 ]).then(function (results) {
-                    var config = results[0];
-                    var schema = results[1];
-
-                    page.querySelector('#txtTmdbApiKey').value = config.TmdbApiKey || '';
-
-                    buildRules(page.querySelector('#FieldLangRules'), schema, config);
-                    Dashboard.hideLoadingMsg();
+                    if (number !== loadNumber) {
+                        return;
+                    }
+                    find('#txtTmdbApiKey').value = results[0].TmdbApiKey || '';
+                    buildRules(find('#FieldLangRules'), results[1], results[0]);
+                    loadedConfig = results[0];
+                    setStatus(message || 'Ready to save and preview your rules.');
+                    updateButtons();
                 }).catch(function () {
-                    Dashboard.hideLoadingMsg();
-                    Dashboard.alert('Failed to load Field Language configuration.');
+                    if (number === loadNumber) {
+                        setStatus('The settings could not be loaded, so nothing can be saved. Open this page again.');
+                        Dashboard.alert('Failed to load Field Language configuration.');
+                    }
+                }).finally(function () {
+                    if (number === loadNumber) {
+                        Dashboard.hideLoadingMsg();
+                    }
                 });
             }
 
-            document.querySelector('#FieldLangConfigPage').addEventListener('pageshow', function () {
-                load(this);
-            });
+            page.addEventListener('pageshow', function () { load(); });
 
             function saveSettings() {
-                var page = document.querySelector('#FieldLangConfigPage');
+                var number = loadNumber;
+                var expected = settingsOf(loadedConfig);
+                var apiKey = find('#txtTmdbApiKey').value.trim();
+                var edited = collectRules(find('#FieldLangRules'));
+                var rendered = renderedRules(find('#FieldLangRules'));
                 return ApiClient.getPluginConfiguration(pluginId).then(function (config) {
-                    config.TmdbApiKey = page.querySelector('#txtTmdbApiKey').value.trim();
-                    config.Libraries = collectRules(page.querySelector('#FieldLangRules'));
-                    return ApiClient.updatePluginConfiguration(pluginId, config);
+                    if (settingsOf(config) !== expected) {
+                        throw pageError('Not saved: the settings were changed elsewhere since this page was opened. Open the page again and repeat your changes.');
+                    }
+                    config.TmdbApiKey = apiKey;
+                    config.Libraries = mergeRules(config.Libraries || [], edited, rendered);
+                    return ApiClient.updatePluginConfiguration(pluginId, config).then(function (result) {
+                        if (number === loadNumber) {
+                            loadedConfig = config;
+                        }
+                        return result;
+                    });
                 });
             }
 
-            document.querySelector('#txtTmdbApiKey').addEventListener('input', invalidateReview);
-            document.querySelector('#FieldLangConfigForm').addEventListener('submit', function (e) {
+            find('#txtTmdbApiKey').addEventListener('input', function () { invalidateReview(); });
+            // The browser cannot show its message for a field inside a closed library.
+            find('#FieldLangConfigForm').addEventListener('invalid', function (e) {
+                var library = e.target.closest('details');
+                if (library) {
+                    library.open = true;
+                }
+            }, true);
+            find('#FieldLangConfigForm').addEventListener('submit', function (e) {
                 e.preventDefault();
-                invalidateReview();
-                Dashboard.showLoadingMsg();
-                saveSettings().then(function (result) {
-                    Dashboard.processPluginConfigurationUpdateResult(result);
-                    document.querySelector('#FieldLangWorkflowStatus').textContent = 'Settings saved. Preview changes to approve display-title rules.';
-                }).catch(function () {
-                    Dashboard.hideLoadingMsg();
-                    Dashboard.alert('Failed to save Field Language configuration.');
+                perform('Failed to save Field Language configuration.', function () {
+                    invalidateReview('Saving settings…');
+                    var revision = reviewRevision;
+                    var number = loadNumber;
+                    return saveSettings().then(function (result) {
+                        Dashboard.processPluginConfigurationUpdateResult(result);
+                        if (number === loadNumber) {
+                            setStatus(revision === reviewRevision
+                                ? 'Settings saved. Preview changes to approve display-title rules.'
+                                : 'Settings saved, but your later changes are not saved yet. Save again to keep them.');
+                        }
+                    });
                 });
             });
 
@@ -548,100 +722,178 @@
                 });
             }
 
-            document.querySelector('#btnOriginalTitleDryRun').addEventListener('click', function () {
-                var form = document.querySelector('#FieldLangConfigForm');
-                if (!form.reportValidity()) { return; }
-                invalidateReview();
-                var revision = reviewRevision;
-                var button = this;
-                button.disabled = true;
-                document.querySelector('#FieldLangWorkflowStatus').textContent = 'Saving settings and checking titles. This may take a few minutes…';
-                Dashboard.showLoadingMsg();
-                saveSettings().then(function () {
-                    if (revision !== reviewRevision) { throw new Error('settings-changed'); }
-                    return originalTitleRequest('FieldLang/OriginalTitles/DryRun');
-                }).then(function (result) {
-                    if (revision !== reviewRevision) { throw new Error('settings-changed'); }
-                    reviewToken = result.Token;
-                    document.querySelector('#btnOriginalTitleSamples').disabled = false;
-                    document.querySelector('#btnOriginalTitleApprove').disabled = false;
-                    var lines = [result.WouldChange + ' of ' + result.Count + ' titles or locks would change.'];
-                    var choices = '';
-                    (result.Items || []).sort(function (a, b) { return Number(b.WouldChange) - Number(a.WouldChange); }).forEach(function (item) {
-                        lines.push((item.WouldChange ? 'CHANGE' : 'KEEP') + ': ' + item.CurrentTitle
-                            + ' → ' + (item.ProposedTitle || '(none)') + ' [' + item.Reason + ']');
-                        if (item.ProposedTitle && item.WouldChange) {
-                            choices += '<label class="fieldLangLock"><input type="checkbox" data-sample-id="'
-                                + esc(item.ItemId) + '" /><span>' + esc(item.CurrentTitle) + ' → '
-                                + esc(item.ProposedTitle) + '</span></label>';
+            // The preview runs on the server and this page asks for its progress, because a large
+            // library needs longer than a browser or a proxy waits for one response.
+            function followPreview(progress, started, failures) {
+                if (started.load !== loadNumber) {
+                    // The page was opened again and already shows its own state.
+                    return null;
+                }
+                if (started.revision !== reviewRevision) {
+                    throw pageError('Settings changed during the preview. Save and preview again.');
+                }
+                if (progress.State === 'Completed') {
+                    return progress.Result;
+                }
+                if (progress.State === 'Failed') {
+                    throw pageError(progress.Message);
+                }
+                var bar = find('#FieldLangPreviewProgress');
+                bar.hidden = false;
+                if (progress.Total) {
+                    bar.max = progress.Total;
+                    bar.value = progress.Processed;
+                }
+                return new Promise(function (resolve) { setTimeout(resolve, PREVIEW_POLL_MS); }).then(function () {
+                    return ApiClient.getJSON(ApiClient.getUrl('FieldLang/OriginalTitles/DryRun/Progress/' + encodeURIComponent(progress.Id)));
+                }).then(function (next) {
+                    return followPreview(next, started, 0);
+                }, function (error) {
+                    if (error && error.status === 404) {
+                        throw error;
+                    }
+                    // The preview itself continues, so a short interruption does not matter.
+                    if (failures + 1 >= MAX_POLL_FAILURES) {
+                        throw pageError('The settings are saved, but the progress of the preview could not be read. Preview again to see the result.');
+                    }
+                    return followPreview(progress, started, failures + 1);
+                });
+            }
+
+            function titleChoice(attribute, itemId, text) {
+                return '<label class="fieldLangLock"><input type="checkbox" ' + attribute + '="' + esc(itemId)
+                    + '" /><span>' + esc(text) + '</span></label>';
+            }
+
+            function selectedTitles(attribute) {
+                return Array.from(page.querySelectorAll('[' + attribute + ']:checked')).map(function (input) {
+                    return input.getAttribute(attribute);
+                });
+            }
+
+            function showPreview(result) {
+                var items = (result.Items || []).slice().sort(function (a, b) { return Number(b.WouldChange) - Number(a.WouldChange); });
+                var lines = [result.WouldChange + ' of ' + result.Count + ' titles or locks would change.'];
+                if (result.LookupsFailed) {
+                    lines.push(result.LookupsFailed + ' titles could not be checked because TMDb did not answer. Preview again to check them.');
+                }
+                items.forEach(function (item) {
+                    lines.push((item.WouldChange ? 'CHANGE' : 'KEEP') + ': ' + item.CurrentTitle
+                        + ' → ' + (item.ProposedTitle || '(none)') + ' [' + item.Reason + ']');
+                });
+                find('#OriginalTitleDryRunResults').textContent = lines.join('\n');
+                find('#OriginalTitleSampleChoices').innerHTML = items.filter(function (item) {
+                    return item.ProposedTitle && item.WouldChange;
+                }).map(function (item) {
+                    return titleChoice('data-sample-id', item.ItemId, item.CurrentTitle + ' → ' + item.ProposedTitle);
+                }).join('');
+                find('#OriginalTitleSuspendedChoices').innerHTML = items.filter(function (item) {
+                    return item.Suspended;
+                }).map(function (item) {
+                    return titleChoice('data-suspended-id', item.ItemId, item.CurrentTitle);
+                }).join('');
+                reviewToken = result.Token;
+                setStatus('Preview ready. Review the changes below, then approve and apply.');
+            }
+
+            find('#btnOriginalTitleDryRun').addEventListener('click', function () {
+                if (!find('#FieldLangConfigForm').reportValidity()) { return; }
+                perform('Could not save settings or preview titles. Check the server log, then try again.', function () {
+                    invalidateReview('Saving settings and checking titles. This may take a few minutes…');
+                    var started = { revision: reviewRevision, load: loadNumber };
+                    return saveSettings().then(function () {
+                        return originalTitleRequest('FieldLang/OriginalTitles/DryRun/Start');
+                    }).then(function (progress) {
+                        return followPreview(progress, started, 0);
+                    }).then(function (result) {
+                        if (result) {
+                            showPreview(result);
                         }
+                    }).finally(function () {
+                        find('#FieldLangPreviewProgress').hidden = true;
                     });
-                    document.querySelector('#OriginalTitleDryRunResults').textContent = lines.join('\n');
-                    document.querySelector('#OriginalTitleSampleChoices').innerHTML = choices;
-                    document.querySelector('#FieldLangWorkflowStatus').textContent = 'Preview ready. Review the changes below, then approve and apply.';
-                }).catch(function (error) {
-                    document.querySelector('#FieldLangWorkflowStatus').textContent = error && error.message === 'settings-changed'
-                        ? 'Settings changed during the preview. Save and preview again.'
-                        : 'Could not save settings or preview titles. Check the TMDb key and server log, then try again.';
-                }).finally(function () { button.disabled = false; Dashboard.hideLoadingMsg(); });
+                });
             });
 
+            // Resolves to false when the task was running already.
             function runFieldLanguageTask() {
                 return ApiClient.getJSON(ApiClient.getUrl('ScheduledTasks')).then(function (tasks) {
                     var task = tasks.find(function (item) { return item.Key === 'FieldLangApplyTask'; });
                     if (!task) { throw new Error('task-not-found'); }
-                    if ((task.State || '').toLowerCase() === 'running') { return; }
-                    return ApiClient.ajax({ type: 'POST', url: ApiClient.getUrl('ScheduledTasks/Running/' + encodeURIComponent(task.Id)) });
+                    if ((task.State || 'Idle').toLowerCase() !== 'idle') { return false; }
+                    return ApiClient.ajax({ type: 'POST', url: ApiClient.getUrl('ScheduledTasks/Running/' + encodeURIComponent(task.Id)) })
+                        .then(function () { return true; });
+                });
+            }
+
+            function startApprovedRules() {
+                setStatus('Rules approved. Starting the Field Language scheduled task…');
+                return runFieldLanguageTask().then(function (started) {
+                    setStatus(started
+                        ? 'Rules approved and the task has started. Titles update in the background; future imports run on the schedule.'
+                        : 'Rules approved. The task was already running and may have passed some of these titles. Run it again when it has finished, or wait for the next scheduled run.');
+                }).catch(function () {
+                    setStatus('Rules approved, but the task could not be started. Run Apply per-field metadata languages in Dashboard → Scheduled Tasks.');
                 });
             }
 
             function approveOriginalTitles(libraries) {
-                if (!reviewToken) { return; }
-                var ids = [];
-                document.querySelectorAll('[data-sample-id]:checked').forEach(function (input) {
-                    ids.push(input.getAttribute('data-sample-id'));
-                });
-                if (!libraries && (!ids.length || ids.length > 50)) {
-                    Dashboard.alert('Select between 1 and 50 reviewed titles first.');
+                if (busy || !reviewToken) { return; }
+                var ids = libraries ? [] : selectedTitles('data-sample-id');
+                if (!libraries && (!ids.length || ids.length > MAX_SAMPLES)) {
+                    Dashboard.alert('Select between 1 and ' + MAX_SAMPLES + ' reviewed titles first.');
                     return;
                 }
                 if (libraries && !window.confirm('Approve the previewed display-title rules for all configured libraries and future imports, and start applying them now?')) { return; }
-                Dashboard.showLoadingMsg();
-                originalTitleRequest('FieldLang/OriginalTitles/Approve', {
-                    Token: reviewToken, ItemIds: ids, ApproveLibraries: libraries
-                }).then(function (result) {
-                    invalidateReview();
-                    if (!libraries) {
-                        document.querySelector('#FieldLangWorkflowStatus').textContent = 'Applied ' + result.Updated + ' selected sample(s).';
-                        return;
-                    }
-                    document.querySelector('#FieldLangWorkflowStatus').textContent = 'Rules approved. Starting the Field Language scheduled task…';
-                    return runFieldLanguageTask().then(function () {
-                        document.querySelector('#FieldLangWorkflowStatus').textContent = 'Rules approved and the task has started. Titles update in the background; future imports run on the schedule.';
-                    }).catch(function () {
-                        document.querySelector('#FieldLangWorkflowStatus').textContent = 'Rules approved, but the task could not be started. Run Apply per-field metadata languages in Dashboard → Scheduled Tasks.';
+                var token = reviewToken;
+                perform('The server did not confirm the approval. Save and preview again to see the current state.', function () {
+                    invalidateReview('Approving…');
+                    return originalTitleRequest('FieldLang/OriginalTitles/Approve', {
+                        Token: token, ItemIds: ids, ApproveLibraries: libraries
+                    }).then(function (result) {
+                        if (libraries) {
+                            return startApprovedRules();
+                        }
+                        setStatus('Applied ' + result.Updated + ' selected sample(s).'
+                            + (result.Unchanged ? ' ' + result.Unchanged + ' did not need a change or changed meanwhile.' : '')
+                            + (result.Failed ? ' ' + result.Failed + ' could not be written; the next run tries again. The server log has the details.' : ''));
                     });
-                }).catch(function () {
-                    invalidateReview();
-                    document.querySelector('#FieldLangWorkflowStatus').textContent = 'Approval failed or the preview expired. Save and preview again.';
-                }).finally(function () { Dashboard.hideLoadingMsg(); });
+                });
             }
-            document.querySelector('#btnOriginalTitleSamples').addEventListener('click', function () { approveOriginalTitles(false); });
-            document.querySelector('#btnOriginalTitleApprove').addEventListener('click', function () { approveOriginalTitles(true); });
+            find('#btnOriginalTitleSamples').addEventListener('click', function () { approveOriginalTitles(false); });
+            find('#btnOriginalTitleApprove').addEventListener('click', function () { approveOriginalTitles(true); });
 
-            document.querySelector('#btnOriginalTitleRollback').addEventListener('click', function () {
-                if (!window.confirm('Restore every original-title change still owned by Field Language?')) {
+            find('#btnOriginalTitleResume').addEventListener('click', function () {
+                var ids = selectedTitles('data-suspended-id');
+                if (!ids.length) {
+                    Dashboard.alert('Select at least one title first.');
                     return;
                 }
-                Dashboard.showLoadingMsg();
-                originalTitleRequest('FieldLang/OriginalTitles/Rollback').then(function (result) {
-                    invalidateReview();
-                    Dashboard.hideLoadingMsg();
-                    Dashboard.alert('Restored ' + result.Restored + ' title(s); skipped ' + result.Skipped + ' protected/manual item(s).');
-                    load(document.querySelector('#FieldLangConfigPage'));
-                }).catch(function () {
-                    Dashboard.hideLoadingMsg();
-                    Dashboard.alert('Original-title rollback failed. Check the server log.');
+                perform('The server did not confirm the change. Save and preview again to see the current state.', function () {
+                    invalidateReview('Saving…');
+                    return originalTitleRequest('FieldLang/OriginalTitles/Resume', { ItemIds: ids }).then(function (result) {
+                        setStatus(result.Resumed + ' title(s) are managed again.'
+                            + (result.Skipped ? ' ' + result.Skipped + ' could not be resumed because they were locked, removed or changed meanwhile.' : '')
+                            + ' Preview changes to see what approved rules will do.');
+                    });
+                });
+            });
+
+            find('#btnOriginalTitleRollback').addEventListener('click', function () {
+                if (busy || !window.confirm('Restore every original-title change still owned by Field Language?')) {
+                    return;
+                }
+                perform('', function () {
+                    return originalTitleRequest('FieldLang/OriginalTitles/Rollback').then(function (result) {
+                        return 'Restored ' + result.Restored + ' title(s); skipped ' + result.Skipped + ' protected/manual item(s).'
+                            + (result.Failed ? ' ' + result.Failed + ' could not be written. Check the server log, then roll back again.' : '');
+                    }).catch(function (error) {
+                        return describeError(error, 'The server did not confirm the rollback. Check the server log, then roll back again if titles are still changed.');
+                    }).then(function (message) {
+                        Dashboard.alert(message);
+                        // A rollback removes rules, and possibly did so even if it was not confirmed.
+                        return load(message);
+                    });
                 });
             });
         })();

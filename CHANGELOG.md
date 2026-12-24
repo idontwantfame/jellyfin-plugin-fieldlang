@@ -37,6 +37,15 @@ Corrections:
 - Releases: check everything before publishing, resume an interrupted release, and pin the SDK,
   packages and actions.
 
+<!-- generated-commit-changelog -->
+
+### Commits since v2.4.1.0
+
+- chore: raise the version to 2.5.0.0 ([6e6ba37](https://github.com/idontwantfame/jellyfin-plugin-fieldlang/commit/6e6ba3774ace0b08158455524be646c36a0ca769))
+- ci: check releases before publishing and pin the build inputs ([e193599](https://github.com/idontwantfame/jellyfin-plugin-fieldlang/commit/e1935995fa683405f8170f16a4e7a66f2905ead2))
+- fix: keep people's edits and locks, and survive interrupted saves ([ef2a0ec](https://github.com/idontwantfame/jellyfin-plugin-fieldlang/commit/ef2a0ec3b13856e0f93ba7216808726b69982e14))
+- chore: publish catalogue entry for v2.4.1.0 ([ddce07b](https://github.com/idontwantfame/jellyfin-plugin-fieldlang/commit/ddce07bc7c2d83e11fd573615fe8ed90b428dc5d))
+
 ## 2.4.1.0
 
 - Save and preview in one step, then approve and start the scheduled task from the settings page.

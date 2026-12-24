@@ -17,7 +17,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # A push to main must not cancel a manual release, which also runs on main.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' && !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
@@ -28,13 +29,16 @@ jobs:
       tag: ${{ steps.package.outputs.tag }}
       archive: ${{ steps.package.outputs.archive }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: actions/setup-dotnet@v6
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        env:
+          # A folder of its own: next to the runner's SDKs, the newest one would be used instead.
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: '10.0.405'
       - name: Validate manual publishing branch
         if: github.event_name == 'workflow_dispatch' && inputs.publish
         run: test "$GITHUB_REF" = refs/heads/main
@@ -47,6 +51,8 @@ jobs:
       - name: Check configuration JavaScript
         run: |
           node -e 'const fs=require("fs");const vm=require("vm");const page=fs.readFileSync("Jellyfin.Plugin.FieldLang/Configuration/configPage.html","utf8");new vm.Script(page.match(/<script type="text\/javascript">([\s\S]*?)<\/script>/)[1]);'
+      - name: Test the settings page in a browser
+        run: node --test tests/test_config_page.js
       - name: Package plugin and catalogue
         id: package
         env:
@@ -56,7 +62,7 @@ jobs:
           if [ -n "$RELEASE_TAG" ]; then arguments+=(--tag "$RELEASE_TAG"); fi
           python3 scripts/release.py package "${arguments[@]}"
           python3 -c 'import json, os; m=json.load(open("dist/metadata.json")); f=open(os.environ["GITHUB_OUTPUT"], "a"); f.write("tag="+m["tag"]+"\narchive="+m["archive"]+"\n")'
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: field-language
           path: dist/
@@ -80,11 +86,11 @@ jobs:
       RELEASE_ARCHIVE: ${{ needs.build.outputs.archive }}
       BUILD_SHA: ${{ github.sha }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: main
           fetch-depth: 0
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: field-language
           path: dist
@@ -94,24 +100,42 @@ jobs:
           cd dist
           md5sum --check "$RELEASE_ARCHIVE.md5"
           sha256sum --check "$RELEASE_ARCHIVE.sha256"
-      - name: Publish release assets
+      - name: Check the release before publishing
+        id: check
         run: |
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            previous=$(mktemp -d)
-            gh release download "$RELEASE_TAG" --pattern "$RELEASE_ARCHIVE" --dir "$previous"
-            cmp "dist/$RELEASE_ARCHIVE" "$previous/$RELEASE_ARCHIVE"
-            test "$(gh release view "$RELEASE_TAG" --json isDraft,isPrerelease --jq '.isDraft or .isPrerelease')" = false
-          else
-            gh release create "$RELEASE_TAG" \
-              "dist/$RELEASE_ARCHIVE" "dist/$RELEASE_ARCHIVE.md5" "dist/$RELEASE_ARCHIVE.sha256" \
-              dist/manifest.json \
-              --target "$BUILD_SHA" --title "Field Language $RELEASE_TAG" \
-              --notes-file dist/release-notes.md
+          arguments=(--dist dist --current manifest.json --commit "$BUILD_SHA")
+          if tag_commit=$(git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG^{commit}"); then
+            if ! git merge-base --is-ancestor "$tag_commit" HEAD; then
+              echo "::error::The tag $RELEASE_TAG belongs to a commit that is not on main."
+              exit 1
+            fi
+            arguments+=(--tag-commit "$tag_commit")
           fi
+          if unfinished=$(gh release view "$RELEASE_TAG" --json isDraft,isPrerelease --jq '.isDraft or .isPrerelease'); then
+            if [ "$unfinished" != false ]; then
+              echo "::error::$RELEASE_TAG is a draft or a pre-release. Delete or finish it, then run this workflow again."
+              exit 1
+            fi
+            gh release download "$RELEASE_TAG" --dir published
+            arguments+=(--published published)
+          fi
+          action=$(python3 scripts/release.py check-publication "${arguments[@]}")
+          echo "action=$action" >> "$GITHUB_OUTPUT"
+      - name: Publish release assets
+        if: steps.check.outputs.action == 'create'
+        run: |
+          gh release create "$RELEASE_TAG" \
+            "dist/$RELEASE_ARCHIVE" "dist/$RELEASE_ARCHIVE.md5" "dist/$RELEASE_ARCHIVE.sha256" \
+            dist/manifest.json \
+            --target "$BUILD_SHA" --title "Field Language $RELEASE_TAG" \
+            --notes-file dist/release-notes.md
       - name: Update Jellyfin catalogue after publishing
+        env:
+          # The files that are public: those of this run, or those of the run that was interrupted.
+          RELEASE_FILES: ${{ steps.check.outputs.action == 'create' && 'dist' || 'published' }}
         run: |
           git pull --ff-only origin main
-          python3 scripts/release.py merge-manifest --current manifest.json --release dist/manifest.json --changelog CHANGELOG.md
+          python3 scripts/release.py merge-manifest --current manifest.json --release "$RELEASE_FILES/manifest.json" --changelog CHANGELOG.md
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add manifest.json CHANGELOG.md

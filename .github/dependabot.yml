@@ -1,0 +1,8 @@
+# The workflow names actions by commit id, which only stays current with these updates.
+# The Jellyfin packages are left out: their version decides which servers can load the plugin.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
